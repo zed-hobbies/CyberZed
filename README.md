@@ -5,7 +5,7 @@
 
 CyberZed is a **high-performance, multiplayer code editor** forked from [zed-industries/zed](https://github.com/zed-industries/zed).
 
-We build CyberZed because upstream contribution can take time; long review/merge cycles can drain community energy. This fork aims to:
+I build CyberZed because upstream contribution can take time; long review/merge cycles can drain community energy. This fork aims to:
 
 - Ship **more aggressive / experimental** improvements (especially around agent UX and performance).
 - Keep changes **aligned with Zed’s philosophy** (performance-first, pragmatic UX).
