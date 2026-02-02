@@ -1,33 +1,62 @@
-# Zed
+# CyberZed
 
 [![Zed](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zed-industries/zed/main/assets/badge/v0.json)](https://zed.dev)
 [![CI](https://github.com/zed-industries/zed/actions/workflows/run_tests.yml/badge.svg)](https://github.com/zed-industries/zed/actions/workflows/run_tests.yml)
 
-Welcome to Zed, a high-performance, multiplayer code editor from the creators of [Atom](https://github.com/atom/atom) and [Tree-sitter](https://github.com/tree-sitter/tree-sitter).
+CyberZed is a **high-performance, multiplayer code editor** forked from [zed-industries/zed](https://github.com/zed-industries/zed).
+
+We build CyberZed because upstream contribution can take time; long review/merge cycles can drain community energy. This fork aims to:
+
+- Ship **more aggressive / experimental** improvements (especially around agent UX and performance).
+- Keep changes **aligned with Zed’s philosophy** (performance-first, pragmatic UX).
+- Make it easy to **upstream** suitable changes by keeping them clearly identifiable and extractable.
 
 ---
 
-### Installation
+## What’s different?
 
-On macOS, Linux, and Windows you can [download Zed directly](https://zed.dev/download) or install Zed via your local package manager ([macOS](https://zed.dev/docs/installation#macos)/[Linux](https://zed.dev/docs/linux#installing-via-a-package-manager)/[Windows](https://zed.dev/docs/windows#package-managers)).
+- **Faster iteration** on experimental features.
+- **Upstream-friendly discipline**: changes that are good candidates for upstream should be kept small and documented so they can be cherry-picked into a clean PR.
 
-Other platforms are not yet available:
+> Tip: In this repo, we try to note upstreamable changes in commit messages/PR descriptions so they can be migrated into a dedicated “upstream PR” branch or another fork later.
 
-- Web ([tracking issue](https://github.com/zed-industries/zed/issues/5396))
+---
 
-### Developing Zed
+## Installation
+
+If you just want Zed, download it from `https://zed.dev/download`.
+
+CyberZed may not always provide official binaries. If you want CyberZed specifically, build from source (see next section).
+
+---
+
+## Developing CyberZed
+
+CyberZed follows Zed’s build workflow:
 
 - [Building Zed for macOS](./docs/src/development/macos.md)
 - [Building Zed for Linux](./docs/src/development/linux.md)
 - [Building Zed for Windows](./docs/src/development/windows.md)
 
-### Contributing
+---
 
-See [CONTRIBUTING.md](./CONTRIBUTING.md) for ways you can contribute to Zed.
+## Contributing (to CyberZed and/or upstream)
 
-Also... we're hiring! Check out our [jobs](https://zed.dev/jobs) page for open roles.
+See [CONTRIBUTING.md](./CONTRIBUTING.md).
 
-### Licensing
+If you are adding a feature that you believe should land upstream, please:
+
+- Keep the change **minimal and focused** (avoid mixing unrelated refactors).
+- Add a short note in the PR description explaining:
+  - **Why** it’s needed
+  - **Which files** are touched
+  - How it can be **cherry-picked** into a clean upstream PR
+
+---
+
+## Licensing
+
+CyberZed inherits Zed’s licensing and third-party dependency requirements.
 
 License information for third party dependencies must be correctly provided for CI to pass.
 
@@ -37,10 +66,9 @@ We use [`cargo-about`](https://github.com/EmbarkStudios/cargo-about) to automati
 - Is the error `failed to satisfy license requirements` for a dependency? If so, first determine what license the project has and whether this system is sufficient to comply with this license's requirements. If you're unsure, ask a lawyer. Once you've verified that this system is acceptable add the license's SPDX identifier to the `accepted` array in `script/licenses/zed-licenses.toml`.
 - Is `cargo-about` unable to find the license for a dependency? If so, add a clarification field at the end of `script/licenses/zed-licenses.toml`, as specified in the [cargo-about book](https://embarkstudios.github.io/cargo-about/cli/generate/config.html#crate-configuration).
 
+---
+
 ## Sponsorship
 
-Zed is developed by **Zed Industries, Inc.**, a for-profit company.
-
-If you’d like to financially support the project, you can do so via GitHub Sponsors.
-Sponsorships go directly to Zed Industries and are used as general company revenue.
-There are no perks or entitlements associated with sponsorship.
+If you’d like to financially support upstream Zed development, consider GitHub Sponsors for Zed Industries:
+`https://github.com/sponsors/zed-industries`
