@@ -312,14 +312,22 @@ impl ProfilePickerDelegate {
     }
 
     fn candidates_from(profiles: AvailableProfiles) -> Vec<ProfileCandidate> {
-        profiles
-            .into_iter()
-            .map(|(id, name)| ProfileCandidate {
+        let mut builtin = Vec::new();
+        let mut custom = Vec::new();
+        for (id, name) in profiles {
+            let candidate = ProfileCandidate {
                 is_builtin: builtin_profiles::is_builtin(&id),
                 id,
                 name,
-            })
-            .collect()
+            };
+            if candidate.is_builtin {
+                builtin.push(candidate);
+            } else {
+                custom.push(candidate);
+            }
+        }
+        builtin.extend(custom);
+        builtin
     }
 
     fn string_candidates(candidates: &[ProfileCandidate]) -> Vec<StringMatchCandidate> {
@@ -335,6 +343,9 @@ impl ProfilePickerDelegate {
             builtin_profiles::WRITE => Some("Get help to write anything."),
             builtin_profiles::ASK => Some("Chat about your codebase."),
             builtin_profiles::MINIMAL => Some("Chat about anything with no tools."),
+            builtin_profiles::CLUSTER_MODE => Some(
+                "Clarify first, then propose a buildable plan and delegate parallel work to subagents.",
+            ),
             _ => None,
         }
     }

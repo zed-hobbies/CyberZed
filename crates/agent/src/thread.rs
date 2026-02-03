@@ -8,7 +8,6 @@ use crate::{
 };
 use acp_thread::{MentionUri, UserMessageId};
 use action_log::ActionLog;
-use feature_flags::{FeatureFlagAppExt as _, SubagentsFeatureFlag};
 
 use agent_client_protocol as acp;
 use agent_settings::{
@@ -809,7 +808,14 @@ pub struct Thread {
     subagent_context: Option<SubagentContext>,
     /// Weak references to running subagent threads for cancellation propagation
     running_subagents: Vec<WeakEntity<Thread>>,
+    /// Count of completed subagents in this session (transient, resets on reload)
+    completed_subagent_count: usize,
 }
+
+#[derive(Debug)]
+pub struct SubagentCountsUpdated;
+
+impl EventEmitter<SubagentCountsUpdated> for Thread {}
 
 impl Thread {
     fn prompt_capabilities(model: Option<&dyn LanguageModel>) -> acp::PromptCapabilities {
@@ -868,6 +874,7 @@ impl Thread {
             imported: false,
             subagent_context: None,
             running_subagents: Vec::new(),
+            completed_subagent_count: 0,
         }
     }
 
@@ -881,7 +888,8 @@ impl Thread {
         parent_tools: BTreeMap<SharedString, Arc<dyn AnyAgentTool>>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let profile_id = AgentSettings::get_global(cx).default_profile.clone();
+        // 子代理不应继承 cluster_mode 等需要“提 plan / 等审批”的交互式系统提示词，统一使用 write 提示词执行任务并回传结果。
+        let profile_id = agent_settings::AgentProfileId::default();
         let action_log = cx.new(|_cx| ActionLog::new(project.clone()));
         let (prompt_capabilities_tx, prompt_capabilities_rx) =
             watch::channel(Self::prompt_capabilities(Some(model.as_ref())));
@@ -930,6 +938,7 @@ impl Thread {
             imported: false,
             subagent_context: Some(subagent_context),
             running_subagents: Vec::new(),
+            completed_subagent_count: 0,
         }
     }
 
@@ -1130,15 +1139,22 @@ impl Thread {
             imported: db_thread.imported,
             subagent_context: None,
             running_subagents: Vec::new(),
+            completed_subagent_count: 0,
         }
     }
 
     pub fn to_db(&self, cx: &App) -> Task<DbThread> {
         let initial_project_snapshot = self.initial_project_snapshot.clone();
+        let cwd = self
+            .project
+            .read(cx)
+            .active_project_directory(cx)
+            .map(|p| std::path::PathBuf::from(p.as_ref()));
         let mut thread = DbThread {
             title: self.title(),
             messages: self.messages.clone(),
             updated_at: self.updated_at,
+            cwd,
             detailed_summary: self.summary.clone(),
             initial_project_snapshot: None,
             cumulative_token_usage: self.cumulative_token_usage,
@@ -1278,8 +1294,10 @@ impl Thread {
         self.add_tool(TerminalTool::new(self.project.clone(), environment));
         self.add_tool(ThinkingTool);
         self.add_tool(WebSearchTool);
+        self.add_tool(crate::ProposePlanTool);
+        self.add_tool(crate::AskClarificationTool);
 
-        if cx.has_flag::<SubagentsFeatureFlag>() && self.depth() < MAX_SUBAGENT_DEPTH {
+        if self.depth() < MAX_SUBAGENT_DEPTH {
             let parent_tools = self.tools.clone();
             self.add_tool(SubagentTool::new(
                 cx.weak_entity(),
@@ -2427,13 +2445,27 @@ impl Thread {
         self.tools.keys().cloned().collect()
     }
 
-    pub fn register_running_subagent(&mut self, subagent: WeakEntity<Thread>) {
+    pub fn register_running_subagent(
+        &mut self,
+        subagent: WeakEntity<Thread>,
+        cx: &mut Context<Self>,
+    ) {
         self.running_subagents.push(subagent);
+        cx.emit(SubagentCountsUpdated);
     }
 
-    pub fn unregister_running_subagent(&mut self, subagent: &WeakEntity<Thread>) {
+    pub fn unregister_running_subagent(
+        &mut self,
+        subagent: &WeakEntity<Thread>,
+        cx: &mut Context<Self>,
+    ) {
+        let len_before = self.running_subagents.len();
         self.running_subagents
             .retain(|s| s.entity_id() != subagent.entity_id());
+        if self.running_subagents.len() < len_before {
+            self.completed_subagent_count += 1;
+            cx.emit(SubagentCountsUpdated);
+        }
     }
 
     pub fn running_subagent_count(&self) -> usize {
@@ -2441,6 +2473,10 @@ impl Thread {
             .iter()
             .filter(|s| s.upgrade().is_some())
             .count()
+    }
+
+    pub fn completed_subagent_count(&self) -> usize {
+        self.completed_subagent_count
     }
 
     pub fn is_subagent(&self) -> bool {
@@ -2504,14 +2540,19 @@ impl Thread {
             self.messages.len()
         );
 
-        let system_prompt = SystemPromptTemplate {
-            project: self.project_context.read(cx),
-            available_tools,
-            model_name: self.model.as_ref().map(|m| m.name().0.to_string()),
-        }
-        .render(&self.templates)
-        .context("failed to build system prompt")
-        .expect("Invalid template");
+        let system_prompt = if self.profile_id.as_str() == "cluster_mode" {
+            agent_settings::CLUSTER_MODE_SYSTEM_PROMPT.to_string()
+        } else {
+            SystemPromptTemplate {
+                project: self.project_context.read(cx),
+                available_tools,
+                model_name: self.model.as_ref().map(|m| m.name().0.to_string()),
+            }
+            .render(&self.templates)
+            .context("failed to build system prompt")
+            .expect("Invalid template")
+        };
+
         let mut messages = vec![LanguageModelRequestMessage {
             role: Role::System,
             content: vec![system_prompt.into()],

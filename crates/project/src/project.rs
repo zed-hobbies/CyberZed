@@ -80,6 +80,7 @@ use futures::{
 };
 pub use image_store::{ImageItem, ImageStore};
 use image_store::{ImageItemEvent, ImageStoreEvent};
+use std::time::Duration;
 
 use ::git::{blame::Blame, status::FileStatus};
 use gpui::{
@@ -126,7 +127,6 @@ use std::{
     pin::pin,
     str::{self, FromStr},
     sync::Arc,
-    time::Duration,
 };
 
 use task_store::TaskStore;
@@ -230,6 +230,8 @@ pub struct Project {
     _subscriptions: Vec<gpui::Subscription>,
     buffers_needing_diff: HashSet<WeakEntity<Buffer>>,
     git_diff_debouncer: DebouncedDelay<Self>,
+    local_history_debouncers: HashMap<BufferId, DebouncedDelay<Self>>,
+    local_history_buffers: HashMap<BufferId, WeakEntity<Buffer>>,
     remotely_created_models: Arc<Mutex<RemotelyCreatedModels>>,
     terminals: Terminals,
     node: Option<NodeRuntime>,
@@ -1285,6 +1287,8 @@ impl Project {
 
                 buffers_needing_diff: Default::default(),
                 git_diff_debouncer: DebouncedDelay::new(),
+                local_history_debouncers: Default::default(),
+                local_history_buffers: Default::default(),
                 terminals: Terminals {
                     local_handles: Vec::new(),
                 },
@@ -1516,6 +1520,8 @@ impl Project {
                 remote_client: Some(remote.clone()),
                 buffers_needing_diff: Default::default(),
                 git_diff_debouncer: DebouncedDelay::new(),
+                local_history_debouncers: Default::default(),
+                local_history_buffers: Default::default(),
                 terminals: Terminals {
                     local_handles: Vec::new(),
                 },
@@ -1792,6 +1798,8 @@ impl Project {
                 agent_server_store,
                 buffers_needing_diff: Default::default(),
                 git_diff_debouncer: DebouncedDelay::new(),
+                local_history_debouncers: Default::default(),
+                local_history_buffers: Default::default(),
                 terminals: Terminals {
                     local_handles: Vec::new(),
                 },
@@ -3021,9 +3029,50 @@ impl Project {
         }
 
         self.request_buffer_diff_recalculation(buffer, cx);
+        self.local_history_buffers
+            .insert(buffer.read(cx).remote_id(), buffer.downgrade());
 
         cx.subscribe(buffer, |this, buffer, event, cx| {
-            this.on_buffer_event(buffer, event, cx);
+            this.on_buffer_event(buffer.clone(), event, cx);
+            if matches!(event, BufferEvent::Edited) {
+                const LOCAL_HISTORY_DEBOUNCE_MS: u64 = 750;
+                let buffer_id = buffer.read(cx).remote_id();
+                this.local_history_debouncers
+                    .entry(buffer_id)
+                    .or_insert_with(DebouncedDelay::new)
+                    .fire_new(
+                        Duration::from_millis(LOCAL_HISTORY_DEBOUNCE_MS),
+                        cx,
+                        move |this, cx| {
+                            if let (Some(store), Some(buffer)) = (
+                                cx.try_global::<local_history::LocalHistoryStore>(),
+                                this.local_history_buffers
+                                    .get(&buffer_id)
+                                    .and_then(|b| b.upgrade()),
+                            ) {
+                                let file = buffer.read(cx).file();
+                                let worktree_root = file
+                                    .and_then(|f| this.worktree_for_id(f.worktree_id(cx), cx))
+                                    .map(|wt| wt.read(cx).abs_path().to_path_buf());
+                                if let Some(worktree_root) = worktree_root {
+                                    store.save_buffer(&buffer.read(cx), &worktree_root, cx);
+                                }
+                            }
+                            Task::ready(())
+                        },
+                    );
+            }
+            if matches!(event, BufferEvent::Saved) {
+                if let Some(store) = cx.try_global::<local_history::LocalHistoryStore>() {
+                    let file = buffer.read(cx).file();
+                    let worktree_root = file
+                        .and_then(|f| this.worktree_for_id(f.worktree_id(cx), cx))
+                        .map(|wt| wt.read(cx).abs_path().to_path_buf());
+                    if let Some(worktree_root) = worktree_root {
+                        store.save_buffer(&buffer.read(cx), &worktree_root, cx);
+                    }
+                }
+            }
         })
         .detach();
 

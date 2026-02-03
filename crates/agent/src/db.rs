@@ -29,6 +29,8 @@ pub struct DbThreadMetadata {
     #[serde(alias = "summary")]
     pub title: SharedString,
     pub updated_at: DateTime<Utc>,
+    #[serde(default)]
+    pub cwd: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -36,6 +38,9 @@ pub struct DbThread {
     pub title: SharedString,
     pub messages: Vec<DbMessage>,
     pub updated_at: DateTime<Utc>,
+    /// Absolute cwd (project root) for scoping thread history.
+    #[serde(default)]
+    pub cwd: Option<std::path::PathBuf>,
     #[serde(default)]
     pub detailed_summary: Option<SharedString>,
     #[serde(default)]
@@ -80,6 +85,7 @@ impl SharedThread {
             title: format!("🔗 {}", self.title).into(),
             messages: self.messages,
             updated_at: self.updated_at,
+            cwd: None,
             detailed_summary: None,
             initial_project_snapshot: None,
             cumulative_token_usage: Default::default(),
@@ -249,6 +255,7 @@ impl DbThread {
             title: thread.summary,
             messages,
             updated_at: thread.updated_at,
+            cwd: None,
             detailed_summary: match thread.detailed_summary_state {
                 crate::legacy_thread::DetailedSummaryState::NotGenerated
                 | crate::legacy_thread::DetailedSummaryState::Generating => None,
@@ -350,12 +357,24 @@ impl ThreadsDatabase {
             CREATE TABLE IF NOT EXISTS threads (
                 id TEXT PRIMARY KEY,
                 summary TEXT NOT NULL,
+                cwd TEXT,
                 updated_at TEXT NOT NULL,
                 data_type TEXT NOT NULL,
                 data BLOB NOT NULL
             )
         "})?()
         .map_err(|e| anyhow!("Failed to create threads table: {}", e))?;
+
+        // Backfill schema for older DBs (add cwd column if missing).
+        // Ignore errors when the column already exists.
+        if let Err(err) = connection.exec(indoc! {"
+            ALTER TABLE threads ADD COLUMN cwd TEXT
+        "})?() {
+            let msg = err.to_string().to_lowercase();
+            if !msg.contains("duplicate") && !msg.contains("exists") && !msg.contains("already") {
+                return Err(anyhow!("Failed to migrate threads table (add cwd): {}", err));
+            }
+        }
 
         let db = Self {
             executor,
@@ -380,6 +399,7 @@ impl ThreadsDatabase {
         }
 
         let title = thread.title.to_string();
+        let cwd = thread.cwd.clone().map(|p| p.to_string_lossy().into_owned());
         let updated_at = thread.updated_at.to_rfc3339();
         let json_data = serde_json::to_string(&SerializedThread {
             thread,
@@ -392,11 +412,14 @@ impl ThreadsDatabase {
         let data_type = DataType::Zstd;
         let data = compressed;
 
-        let mut insert = connection.exec_bound::<(Arc<str>, String, String, DataType, Vec<u8>)>(indoc! {"
-            INSERT OR REPLACE INTO threads (id, summary, updated_at, data_type, data) VALUES (?, ?, ?, ?, ?)
+        let mut insert =
+            connection.exec_bound::<(Arc<str>, String, Option<String>, String, DataType, Vec<u8>)>(
+                indoc! {"
+            INSERT OR REPLACE INTO threads (id, summary, cwd, updated_at, data_type, data)
+            VALUES (?, ?, ?, ?, ?, ?)
         "})?;
 
-        insert((id.0, title, updated_at, data_type, data))?;
+        insert((id.0, title, cwd, updated_at, data_type, data))?;
 
         Ok(())
     }
@@ -408,18 +431,19 @@ impl ThreadsDatabase {
             let connection = connection.lock();
 
             let mut select =
-                connection.select_bound::<(), (Arc<str>, String, String)>(indoc! {"
-                SELECT id, summary, updated_at FROM threads ORDER BY updated_at DESC
+                connection.select_bound::<(), (Arc<str>, String, Option<String>, String)>(indoc! {"
+                SELECT id, summary, cwd, updated_at FROM threads ORDER BY updated_at DESC
             "})?;
 
             let rows = select(())?;
             let mut threads = Vec::new();
 
-            for (id, summary, updated_at) in rows {
+            for (id, summary, cwd, updated_at) in rows {
                 threads.push(DbThreadMetadata {
                     id: acp::SessionId::new(id),
                     title: summary.into(),
                     updated_at: DateTime::parse_from_rfc3339(&updated_at)?.with_timezone(&Utc),
+                    cwd: cwd.map(std::path::PathBuf::from),
                 });
             }
 

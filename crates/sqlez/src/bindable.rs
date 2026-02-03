@@ -425,6 +425,7 @@ macro_rules! impl_tuple_row_traits {
     }
 }
 
+impl_tuple_row_traits!(t1: T1);
 impl_tuple_row_traits!(t1: T1, t2: T2);
 impl_tuple_row_traits!(t1: T1, t2: T2, t3: T3);
 impl_tuple_row_traits!(t1: T1, t2: T2, t3: T3, t4: T4);

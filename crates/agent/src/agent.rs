@@ -350,6 +350,7 @@ impl NativeAgent {
             }),
             cx.subscribe(&thread_handle, Self::handle_thread_title_updated),
             cx.subscribe(&thread_handle, Self::handle_thread_token_usage_updated),
+            cx.subscribe(&thread_handle, Self::handle_thread_subagent_counts_updated),
             cx.observe(&thread_handle, move |this, thread, cx| {
                 this.save_thread(thread, cx)
             }),
@@ -557,6 +558,30 @@ impl NativeAgent {
             task.await
         })
         .detach_and_log_err(cx);
+    }
+
+    fn handle_thread_subagent_counts_updated(
+        &mut self,
+        thread: Entity<Thread>,
+        _: &crate::thread::SubagentCountsUpdated,
+        cx: &mut Context<Self>,
+    ) {
+        let (session_id, running_count, completed_count) = {
+            let thread_read = thread.read(cx);
+            (
+                thread_read.id().clone(),
+                thread_read.running_subagent_count(),
+                thread_read.completed_subagent_count(),
+            )
+        };
+
+        if let Some(session) = self.sessions.get(&session_id) {
+            if let Some(acp_thread) = session.acp_thread.upgrade() {
+                acp_thread.update(cx, |acp_thread, _| {
+                    acp_thread.set_subagent_counts(running_count, completed_count);
+                });
+            }
+        }
     }
 
     fn handle_thread_token_usage_updated(
@@ -1425,7 +1450,7 @@ impl NativeAgentSessionList {
     fn to_session_info(entry: DbThreadMetadata) -> AgentSessionInfo {
         AgentSessionInfo {
             session_id: entry.id,
-            cwd: None,
+            cwd: entry.cwd,
             title: Some(entry.title),
             updated_at: Some(entry.updated_at),
             meta: None,
@@ -1440,13 +1465,23 @@ impl NativeAgentSessionList {
 impl AgentSessionList for NativeAgentSessionList {
     fn list_sessions(
         &self,
-        _request: AgentSessionListRequest,
+        request: AgentSessionListRequest,
         cx: &mut App,
     ) -> Task<Result<AgentSessionListResponse>> {
+        let requested_cwd = request.cwd.clone();
         let sessions = self
             .thread_store
             .read(cx)
             .entries()
+            .filter(|entry| {
+                let Some(requested_cwd) = requested_cwd.as_ref() else {
+                    return true;
+                };
+                let Some(entry_cwd) = entry.cwd.as_ref() else {
+                    return false;
+                };
+                entry_cwd == requested_cwd
+            })
             .map(Self::to_session_info)
             .collect();
         Task::ready(Ok(AgentSessionListResponse::new(sessions)))

@@ -97,6 +97,8 @@ members = [
     "crates/json_schema_store",
     "crates/keymap_editor",
     "crates/language",
+    "crates/local_history",
+    "crates/local_history_ui",
     "crates/language_extension",
     "crates/language_model",
     "crates/language_models",
@@ -336,6 +338,8 @@ journal = { path = "crates/journal" }
 json_schema_store = { path = "crates/json_schema_store" }
 keymap_editor = { path = "crates/keymap_editor" }
 language = { path = "crates/language" }
+local_history = { path = "crates/local_history" }
+local_history_ui = { path = "crates/local_history_ui" }
 language_extension = { path = "crates/language_extension" }
 language_model = { path = "crates/language_model" }
 language_models = { path = "crates/language_models" }

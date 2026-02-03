@@ -1,3 +1,4 @@
+mod ask_clarification_tool;
 mod context_server_registry;
 mod copy_path_tool;
 mod create_directory_tool;
@@ -11,6 +12,7 @@ mod list_directory_tool;
 mod move_path_tool;
 mod now_tool;
 mod open_tool;
+mod propose_plan_tool;
 mod read_file_tool;
 mod restore_file_from_disk_tool;
 mod save_file_tool;
@@ -25,6 +27,7 @@ use feature_flags::{FeatureFlagAppExt, SubagentsFeatureFlag};
 use gpui::App;
 use language_model::{LanguageModelRequestTool, LanguageModelToolSchemaFormat};
 
+pub use ask_clarification_tool::*;
 pub use context_server_registry::*;
 pub use copy_path_tool::*;
 pub use create_directory_tool::*;
@@ -38,6 +41,7 @@ pub use list_directory_tool::*;
 pub use move_path_tool::*;
 pub use now_tool::*;
 pub use open_tool::*;
+pub use propose_plan_tool::*;
 pub use read_file_tool::*;
 pub use restore_file_from_disk_tool::*;
 pub use save_file_tool::*;
@@ -108,6 +112,8 @@ tools! {
     RestoreFileFromDiskTool,
     SaveFileTool,
     SubagentTool,
+    ProposePlanTool,
+    AskClarificationTool,
     TerminalTool,
     ThinkingTool,
     WebSearchTool,

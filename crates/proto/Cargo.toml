@@ -23,6 +23,7 @@ serde.workspace = true
 
 [build-dependencies]
 prost-build.workspace = true
+protoc-bin-vendored = "3"
 
 [dev-dependencies]
 collections = { workspace = true, features = ["test-support"] }

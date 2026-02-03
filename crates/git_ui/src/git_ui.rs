@@ -21,6 +21,7 @@ use gpui::{
     Action, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, SharedString,
     Window, actions,
 };
+use local_history::OpenLocalHistory;
 use menu::{Cancel, Confirm};
 use onboarding::GitOnboardingModal;
 use project::git_store::Repository;
@@ -42,6 +43,7 @@ pub mod file_history_view;
 pub mod git_panel;
 mod git_panel_settings;
 pub mod git_picker;
+mod local_history_diff_view;
 pub mod multi_diff_view;
 pub mod onboarding;
 pub mod picker_prompt;
@@ -76,6 +78,16 @@ pub fn init(cx: &mut App) {
         git_panel::register(workspace);
         repository_selector::register(workspace);
         git_picker::register(workspace);
+
+        workspace.register_action(|workspace, _: &OpenLocalHistory, window, cx| {
+            workspace.open_panel::<git_panel::GitPanel>(window, cx);
+            let Some(panel) = workspace.panel::<git_panel::GitPanel>(cx) else {
+                return;
+            };
+            panel.update(cx, |panel, cx| {
+                panel.show_timeline(window, cx);
+            });
+        });
 
         let project = workspace.project().read(cx);
         if project.is_read_only(cx) {

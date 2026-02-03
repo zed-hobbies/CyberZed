@@ -1065,6 +1065,7 @@
           "open": true,
           "grep": true,
           "subagent": true,
+          "propose_plan": true,
           "terminal": true,
           "thinking": true,
           "web_search": true,
@@ -1085,9 +1086,30 @@
           "open": true,
           "grep": true,
           "subagent": true,
+          "propose_plan": true,
           "thinking": true,
           "web_search": true,
         },
+      },
+      "cluster_mode": {
+        "name": "Cluster Mode",
+        "enable_all_context_servers": true,
+        "tools": {
+          "ask_clarification": true,
+          "propose_plan": true,
+          "subagent": true,
+          "read_file": true,
+          "find_path": true,
+          "grep": true,
+          "list_directory": true,
+          "project_notifications": true,
+          "terminal": true,
+          "thinking": true,
+          "web_search": true,
+          "diagnostics": true,
+          "edit_file": true,
+          "save_file": true
+        }
       },
       "minimal": {
         "name": "Minimal",

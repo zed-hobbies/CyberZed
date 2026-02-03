@@ -12,6 +12,10 @@ pub const TOOL_NAME_META_KEY: &str = "tool_name";
 /// The tool name for subagent spawning
 pub const SUBAGENT_TOOL_NAME: &str = "subagent";
 
+/// The tool name for proposing a plan
+pub const PROPOSE_PLAN_TOOL_NAME: &str = "propose_plan";
+pub const ASK_CLARIFICATION_TOOL_NAME: &str = "ask_clarification";
+
 /// Helper to extract tool name from ACP meta
 pub fn tool_name_from_meta(meta: &Option<acp::Meta>) -> Option<SharedString> {
     meta.as_ref()
@@ -254,6 +258,24 @@ impl ToolCall {
 
         let tool_name = tool_name_from_meta(&tool_call.meta);
 
+        if tool_name
+            .as_ref()
+            .is_some_and(|n| n.as_ref() == PROPOSE_PLAN_TOOL_NAME)
+            && let Some(raw_input) = tool_call.raw_input.as_ref()
+            && let Some(plan) = propose_plan_content_from_raw_input(raw_input)
+        {
+            content.insert(0, ToolCallContent::Plan(plan));
+        }
+
+        if tool_name
+            .as_ref()
+            .is_some_and(|n| n.as_ref() == ASK_CLARIFICATION_TOOL_NAME)
+            && let Some(raw_input) = tool_call.raw_input.as_ref()
+            && let Some(clarification) = clarification_content_from_raw_input(raw_input)
+        {
+            content.insert(0, ToolCallContent::Clarification(clarification));
+        }
+
         let result = Self {
             id: tool_call.tool_call_id,
             label: cx
@@ -347,6 +369,43 @@ impl ToolCall {
             self.raw_input = Some(raw_input);
         }
 
+        if self
+            .tool_name
+            .as_ref()
+            .is_some_and(|n| n.as_ref() == PROPOSE_PLAN_TOOL_NAME)
+            && let Some(raw_input) = self.raw_input.as_ref()
+            && let Some(plan) = propose_plan_content_from_raw_input(raw_input)
+        {
+            if let Some(ix) = self
+                .content
+                .iter()
+                .position(|c| matches!(c, ToolCallContent::Plan(_)))
+            {
+                self.content[ix] = ToolCallContent::Plan(plan);
+            } else {
+                self.content.insert(0, ToolCallContent::Plan(plan));
+            }
+        }
+
+        if self
+            .tool_name
+            .as_ref()
+            .is_some_and(|n| n.as_ref() == ASK_CLARIFICATION_TOOL_NAME)
+            && let Some(raw_input) = self.raw_input.as_ref()
+            && let Some(clarification) = clarification_content_from_raw_input(raw_input)
+        {
+            if let Some(ix) = self
+                .content
+                .iter()
+                .position(|c| matches!(c, ToolCallContent::Clarification(_)))
+            {
+                self.content[ix] = ToolCallContent::Clarification(clarification);
+            } else {
+                self.content
+                    .insert(0, ToolCallContent::Clarification(clarification));
+            }
+        }
+
         if let Some(raw_output) = raw_output {
             if self.content.is_empty()
                 && let Some(markdown) = markdown_for_raw_output(&raw_output, &language_registry, cx)
@@ -367,6 +426,8 @@ impl ToolCall {
             ToolCallContent::ContentBlock(_) => None,
             ToolCallContent::Terminal(_) => None,
             ToolCallContent::SubagentThread(_) => None,
+            ToolCallContent::Plan(_) => None,
+            ToolCallContent::Clarification(_) => None,
         })
     }
 
@@ -376,6 +437,8 @@ impl ToolCall {
             ToolCallContent::ContentBlock(_) => None,
             ToolCallContent::Diff(_) => None,
             ToolCallContent::SubagentThread(_) => None,
+            ToolCallContent::Plan(_) => None,
+            ToolCallContent::Clarification(_) => None,
         })
     }
 
@@ -689,6 +752,48 @@ pub enum ToolCallContent {
     Diff(Entity<Diff>),
     Terminal(Entity<Terminal>),
     SubagentThread(Entity<AcpThread>),
+    Plan(ProposePlanContent),
+    Clarification(ClarificationContent),
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct ClarificationContent {
+    pub questions: Vec<Question>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct Question {
+    pub question: String,
+    #[serde(default)]
+    pub options: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct ProposePlanContent {
+    pub thinking: String,
+    pub proposed_modules: Vec<PlanModule>,
+    pub risk_assessment: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct PlanModule {
+    pub name: String,
+    pub description: String,
+    pub dependencies: Vec<String>,
+    #[serde(default)]
+    pub execution_tier: Option<String>,
+}
+
+fn propose_plan_content_from_raw_input(
+    raw_input: &serde_json::Value,
+) -> Option<ProposePlanContent> {
+    serde_json::from_value(raw_input.clone()).ok()
+}
+
+fn clarification_content_from_raw_input(
+    raw_input: &serde_json::Value,
+) -> Option<ClarificationContent> {
+    serde_json::from_value(raw_input.clone()).ok()
 }
 
 impl ToolCallContent {
@@ -761,6 +866,11 @@ impl ToolCallContent {
             Self::Diff(diff) => diff.read(cx).to_markdown(cx),
             Self::Terminal(terminal) => terminal.read(cx).to_markdown(cx),
             Self::SubagentThread(thread) => thread.read(cx).to_markdown(cx),
+            Self::Plan(plan) => format!("Plan proposed: {} modules", plan.proposed_modules.len()),
+            Self::Clarification(clarification) => format!(
+                "Clarification requested: {} questions",
+                clarification.questions.len()
+            ),
         }
     }
 
@@ -777,6 +887,20 @@ impl ToolCallContent {
             _ => None,
         }
     }
+
+    pub fn plan(&self) -> Option<&ProposePlanContent> {
+        match self {
+            Self::Plan(plan) => Some(plan),
+            _ => None,
+        }
+    }
+
+    pub fn clarification(&self) -> Option<&ClarificationContent> {
+        match self {
+            Self::Clarification(clarification) => Some(clarification),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -785,6 +909,7 @@ pub enum ToolCallUpdate {
     UpdateDiff(ToolCallUpdateDiff),
     UpdateTerminal(ToolCallUpdateTerminal),
     UpdateSubagentThread(ToolCallUpdateSubagentThread),
+    UpdatePlan(ToolCallUpdatePlan),
 }
 
 impl ToolCallUpdate {
@@ -794,6 +919,7 @@ impl ToolCallUpdate {
             Self::UpdateDiff(diff) => &diff.id,
             Self::UpdateTerminal(terminal) => &terminal.id,
             Self::UpdateSubagentThread(subagent) => &subagent.id,
+            Self::UpdatePlan(plan) => &plan.id,
         }
     }
 }
@@ -838,6 +964,18 @@ impl From<ToolCallUpdateSubagentThread> for ToolCallUpdate {
 pub struct ToolCallUpdateSubagentThread {
     pub id: acp::ToolCallId,
     pub thread: Entity<AcpThread>,
+}
+
+impl From<ToolCallUpdatePlan> for ToolCallUpdate {
+    fn from(plan: ToolCallUpdatePlan) -> Self {
+        Self::UpdatePlan(plan)
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub struct ToolCallUpdatePlan {
+    pub id: acp::ToolCallId,
+    pub content: ProposePlanContent,
 }
 
 #[derive(Debug, Default)]
@@ -967,6 +1105,12 @@ pub struct AcpThread {
     // subagent cancellation fields
     user_stopped: Arc<std::sync::atomic::AtomicBool>,
     user_stop_tx: watch::Sender<bool>,
+    /// Count of running subagents (transient, not persisted)
+    running_subagent_count: usize,
+    /// Count of completed subagents (transient, not persisted)
+    completed_subagent_count: usize,
+    /// 当前对话的工具自动允许覆盖：Some(true)=全托管，Some(false)=需要确认，None=跟随全局设置
+    always_allow_tool_actions_override: Option<bool>,
 }
 
 impl From<&AcpThread> for ActionLogTelemetry {
@@ -1202,7 +1346,23 @@ impl AcpThread {
             pending_terminal_exit: HashMap::default(),
             user_stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             user_stop_tx,
+            running_subagent_count: 0,
+            completed_subagent_count: 0,
+            always_allow_tool_actions_override: None,
         }
+    }
+
+    pub fn always_allow_tool_actions_override(&self) -> Option<bool> {
+        self.always_allow_tool_actions_override
+    }
+
+    pub fn set_always_allow_tool_actions_override(
+        &mut self,
+        value: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        self.always_allow_tool_actions_override = value;
+        cx.notify();
     }
 
     pub fn prompt_capabilities(&self) -> acp::PromptCapabilities {
@@ -1222,6 +1382,19 @@ impl AcpThread {
 
     pub fn user_stop_receiver(&self) -> watch::Receiver<bool> {
         self.user_stop_tx.receiver()
+    }
+
+    pub fn running_subagent_count(&self) -> usize {
+        self.running_subagent_count
+    }
+
+    pub fn completed_subagent_count(&self) -> usize {
+        self.completed_subagent_count
+    }
+
+    pub fn set_subagent_counts(&mut self, running: usize, completed: usize) {
+        self.running_subagent_count = running;
+        self.completed_subagent_count = completed;
     }
 
     pub fn connection(&self) -> &Rc<dyn AgentConnection> {
@@ -1497,6 +1670,8 @@ impl AcpThread {
         let languages = self.project.read(cx).languages().clone();
         let path_style = self.project.read(cx).path_style(cx);
 
+        let mut resolve_locations_for: Option<acp::ToolCallId> = None;
+
         let ix = match self.index_for_tool_call(update.id()) {
             Some(ix) => ix,
             None => {
@@ -1529,10 +1704,38 @@ impl AcpThread {
 
         match update {
             ToolCallUpdate::UpdateFields(update) => {
+                let was_terminal = matches!(
+                    call.status,
+                    ToolCallStatus::Completed
+                        | ToolCallStatus::Failed
+                        | ToolCallStatus::Rejected
+                        | ToolCallStatus::Canceled
+                );
                 let location_updated = update.fields.locations.is_some();
                 call.update_fields(update.fields, languages, path_style, &self.terminals, cx)?;
                 if location_updated {
-                    self.resolve_locations(update.tool_call_id, cx);
+                    resolve_locations_for = Some(update.tool_call_id);
+                }
+                let is_terminal = matches!(
+                    call.status,
+                    ToolCallStatus::Completed
+                        | ToolCallStatus::Failed
+                        | ToolCallStatus::Rejected
+                        | ToolCallStatus::Canceled
+                );
+                if is_terminal && !was_terminal {
+                    let subagent_count = call
+                        .content
+                        .iter()
+                        .filter(|c| matches!(c, ToolCallContent::SubagentThread(_)))
+                        .count();
+                    if subagent_count > 0 {
+                        self.running_subagent_count =
+                            self.running_subagent_count.saturating_sub(subagent_count);
+                        if matches!(call.status, ToolCallStatus::Completed) {
+                            self.completed_subagent_count += subagent_count;
+                        }
+                    }
                 }
             }
             ToolCallUpdate::UpdateDiff(update) => {
@@ -1545,15 +1748,27 @@ impl AcpThread {
                     .push(ToolCallContent::Terminal(update.terminal));
             }
             ToolCallUpdate::UpdateSubagentThread(update) => {
+                let is_duplicate = call.content.iter().any(|c| {
+                    matches!(c, ToolCallContent::SubagentThread(existing) if existing == &update.thread)
+                });
                 debug_assert!(
-                    !call.content.iter().any(|c| {
-                        matches!(c, ToolCallContent::SubagentThread(existing) if existing == &update.thread)
-                    }),
+                    !is_duplicate,
                     "Duplicate SubagentThread update for the same AcpThread entity"
                 );
-                call.content
-                    .push(ToolCallContent::SubagentThread(update.thread));
+                if !is_duplicate {
+                    call.content
+                        .push(ToolCallContent::SubagentThread(update.thread));
+                    self.running_subagent_count += 1;
+                }
             }
+            ToolCallUpdate::UpdatePlan(update) => {
+                call.content.clear();
+                call.content.push(ToolCallContent::Plan(update.content));
+            }
+        }
+
+        if let Some(tool_call_id) = resolve_locations_for {
+            self.resolve_locations(tool_call_id, cx);
         }
 
         cx.emit(AcpThreadEvent::EntryUpdated(ix));
@@ -1745,7 +1960,10 @@ impl AcpThread {
     ) -> Result<BoxFuture<'static, acp::RequestPermissionOutcome>> {
         let (tx, rx) = oneshot::channel();
 
-        if respect_always_allow_setting && AgentSettings::get_global(cx).always_allow_tool_actions {
+        let always_allow_tool_actions = self
+            .always_allow_tool_actions_override
+            .unwrap_or_else(|| AgentSettings::get_global(cx).always_allow_tool_actions);
+        if respect_always_allow_setting && always_allow_tool_actions {
             // Don't use AllowAlways, because then if you were to turn off always_allow_tool_actions,
             // some tools would (incorrectly) continue to auto-accept.
             if let Some(allow_once_option) = options.allow_once_option_id() {
@@ -1837,6 +2055,57 @@ impl AcpThread {
 
     pub fn plan(&self) -> &Plan {
         &self.plan
+    }
+
+    pub fn set_plan_from_propose_plan(&mut self, plan: ProposePlanContent, cx: &mut Context<Self>) {
+        let mut entries = Vec::with_capacity(plan.proposed_modules.len());
+        for (index, module) in plan.proposed_modules.into_iter().enumerate() {
+            let status = if index == 0 {
+                acp::PlanEntryStatus::InProgress
+            } else {
+                acp::PlanEntryStatus::Pending
+            };
+            let text = if module.description.trim().is_empty() {
+                format!("**{}**", module.name)
+            } else {
+                format!("**{}**\n\n{}", module.name, module.description)
+            };
+            entries.push(PlanEntry {
+                content: cx.new(|cx| Markdown::new(text.into(), None, None, cx)),
+                priority: acp::PlanEntryPriority::Medium,
+                status,
+            });
+        }
+        self.plan.entries = entries;
+        cx.notify();
+    }
+
+    pub fn set_plan_entry_in_progress(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.plan.entries.len() {
+            return;
+        }
+        for (ix, entry) in self.plan.entries.iter_mut().enumerate() {
+            if ix == index {
+                entry.status = acp::PlanEntryStatus::InProgress;
+            } else if matches!(entry.status, acp::PlanEntryStatus::InProgress) {
+                entry.status = acp::PlanEntryStatus::Pending;
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn complete_plan_entry_and_advance(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.plan.entries.len() {
+            return;
+        }
+        self.plan.entries[index].status = acp::PlanEntryStatus::Completed;
+        for entry in self.plan.entries.iter_mut().skip(index + 1) {
+            if matches!(entry.status, acp::PlanEntryStatus::Pending) {
+                entry.status = acp::PlanEntryStatus::InProgress;
+                break;
+            }
+        }
+        cx.notify();
     }
 
     pub fn update_plan(&mut self, request: acp::Plan, cx: &mut Context<Self>) {

@@ -1,8 +1,8 @@
 use acp_thread::{
-    AcpThread, AcpThreadEvent, AgentSessionInfo, AgentThreadEntry, AssistantMessage,
-    AssistantMessageChunk, AuthRequired, LoadError, MentionUri, PermissionOptionChoice,
-    PermissionOptions, RetryStatus, ThreadStatus, ToolCall, ToolCallContent, ToolCallStatus,
-    UserMessageId,
+    AcpThread, AcpThreadEvent, AgentModelInfo, AgentModelList, AgentSessionInfo, AgentThreadEntry,
+    AssistantMessage, AssistantMessageChunk, AuthRequired, LoadError, MentionUri,
+    PermissionOptionChoice, PermissionOptions, RetryStatus, ThreadStatus, ToolCall, ToolCallContent,
+    ToolCallStatus, UserMessageId,
 };
 use acp_thread::{AgentConnection, Plan};
 use action_log::{ActionLog, ActionLogTelemetry};
@@ -43,9 +43,11 @@ use rope::Point;
 use settings::{NotifyWhenAgentWaiting, Settings as _, SettingsStore};
 use std::cell::RefCell;
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 use std::{collections::BTreeMap, rc::Rc, time::Duration};
+use task::{HideStrategy, RevealStrategy, RevealTarget, Shell, SpawnInTerminal, TaskId};
 use terminal_view::terminal_panel::TerminalPanel;
 use text::{Anchor, ToPoint as _};
 use theme::AgentFontSize;
@@ -81,6 +83,7 @@ use crate::{
     CycleFavoriteModels, CycleModeSelector, EditFirstQueuedMessage, ExpandMessageEditor,
     ExternalAgentInitialContent, Follow, KeepAll, NewThread, OpenAddContextMenu, OpenAgentDiff,
     OpenHistory, RejectAll, RejectOnce, RemoveFirstQueuedMessage, SelectPermissionGranularity,
+    SelectSubagentTierModel, SetPlanModuleExecutionTier,
     SendImmediately, SendNextQueuedMessage, ToggleProfileSelector, ToggleThinkingMode,
 };
 
@@ -331,6 +334,10 @@ pub struct AcpThreadView {
     project: Entity<Project>,
     thread_store: Option<Entity<ThreadStore>>,
     prompt_store: Option<Entity<PromptStore>>,
+    prompt_capabilities: Rc<RefCell<PromptCapabilities>>,
+    available_commands: Rc<RefCell<Vec<acp::AvailableCommand>>>,
+    cached_user_commands: Rc<RefCell<HashMap<String, UserSlashCommand>>>,
+    cached_user_command_errors: Rc<RefCell<Vec<CommandLoadError>>>,
     thread_state: ThreadState,
     login: Option<task::SpawnInTerminal>, // is some <=> Active | Unauthenticated
     recent_history_entries: Vec<AgentSessionInfo>,
@@ -343,7 +350,7 @@ pub struct AcpThreadView {
     notification_subscriptions: HashMap<WindowHandle<AgentNotification>, Vec<Subscription>>,
     slash_command_registry: Option<Entity<SlashCommandRegistry>>,
     auth_task: Option<Task<()>>,
-    _subscriptions: [Subscription; 4],
+    _subscriptions: [Subscription; 5],
     show_codex_windows_warning: bool,
     in_flight_prompt: Option<Vec<acp::ContentBlock>>,
     add_context_menu_handle: PopoverMenuHandle<ContextMenu>,
@@ -367,6 +374,10 @@ impl AcpThreadView {
 
 enum ThreadState {
     Loading(Entity<LoadingView>),
+    Draft {
+        connection: Rc<dyn AgentConnection>,
+        cwd: std::path::PathBuf,
+    },
     Active(ActiveThreadState),
     LoadError(LoadError),
     Unauthenticated {
@@ -456,6 +467,16 @@ impl AcpThreadView {
                 window,
                 Self::handle_agent_servers_updated,
             ),
+            cx.observe(&project, |this, project, cx| {
+                // Keep session history scoped to the active project/worktree.
+                // When the active directory changes, refresh history and replace in-memory sessions.
+                let cwd_filter = project
+                    .read(cx)
+                    .active_project_directory(cx)
+                    .map(|p| std::path::PathBuf::from(p.as_ref()));
+                this.history
+                    .update(cx, |history, cx| history.set_cwd_filter(cwd_filter, cx));
+            }),
         ];
 
         cx.on_release(|this, cx| {
@@ -517,6 +538,13 @@ impl AcpThreadView {
             this.update_recent_history_from_cache(&history, cx);
         });
 
+        // Scope session history to the current project/worktree by default.
+        let cwd_filter = project
+            .read(cx)
+            .active_project_directory(cx)
+            .map(|p| std::path::PathBuf::from(p.as_ref()));
+        history.update(cx, |history, cx| history.set_cwd_filter(cwd_filter, cx));
+
         Self {
             agent: agent.clone(),
             agent_server_store,
@@ -524,6 +552,10 @@ impl AcpThreadView {
             project: project.clone(),
             thread_store,
             prompt_store,
+            prompt_capabilities: prompt_capabilities.clone(),
+            available_commands: available_commands.clone(),
+            cached_user_commands: cached_user_commands.clone(),
+            cached_user_command_errors: cached_user_command_errors.clone(),
             thread_state: Self::initial_state(
                 agent.clone(),
                 resume_thread,
@@ -559,6 +591,10 @@ impl AcpThreadView {
         let available_commands = Rc::new(RefCell::new(vec![]));
         let cached_user_commands = Rc::new(RefCell::new(collections::HashMap::default()));
         let cached_user_command_errors = Rc::new(RefCell::new(Vec::new()));
+        self.prompt_capabilities = prompt_capabilities.clone();
+        self.available_commands = available_commands.clone();
+        self.cached_user_commands = cached_user_commands.clone();
+        self.cached_user_command_errors = cached_user_command_errors.clone();
 
         let resume_thread_metadata = if let ThreadState::Active(ActiveThreadState {
             resume_thread_metadata,
@@ -597,15 +633,173 @@ impl AcpThreadView {
         cx.notify();
     }
 
+    fn activate_thread(
+        &mut self,
+        thread: Entity<AcpThread>,
+        workspace: WeakEntity<Workspace>,
+        resumed_without_history: bool,
+        resume_thread_metadata: Option<AgentSessionInfo>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let action_log = thread.read(cx).action_log().clone();
+
+        self.prompt_capabilities
+            .replace(thread.read(cx).prompt_capabilities());
+
+        let prompt_capabilities = self.prompt_capabilities.clone();
+        let available_commands = self.available_commands.clone();
+        let cached_user_commands = self.cached_user_commands.clone();
+        let cached_user_command_errors = self.cached_user_command_errors.clone();
+
+        let entry_view_state = cx.new(|_| {
+            EntryViewState::new(
+                self.workspace.clone(),
+                self.project.downgrade(),
+                self.thread_store.clone(),
+                self.history.downgrade(),
+                self.prompt_store.clone(),
+                prompt_capabilities.clone(),
+                available_commands.clone(),
+                cached_user_commands.clone(),
+                cached_user_command_errors.clone(),
+                self.agent.name(),
+            )
+        });
+
+        let count = thread.read(cx).entries().len();
+        let list_state = ListState::new(0, gpui::ListAlignment::Bottom, px(2048.0));
+        entry_view_state.update(cx, |view_state, cx| {
+            for ix in 0..count {
+                view_state.sync_entry(ix, &thread, window, cx);
+            }
+            list_state.splice_focusable(
+                0..0,
+                (0..count).map(|ix| view_state.entry(ix)?.focus_handle(cx)),
+            );
+        });
+
+        AgentDiff::set_active_thread(&workspace, thread.clone(), window, cx);
+
+        let connection = thread.read(cx).connection().clone();
+        let session_id = thread.read(cx).session_id().clone();
+        let session_list = connection
+            .supports_session_history(cx)
+            .then(|| connection.session_list(cx))
+            .flatten();
+        self.history.update(cx, |history, cx| {
+            history.set_session_list(session_list, cx);
+        });
+
+        let config_options_provider = connection.session_config_options(&session_id, cx);
+        let (config_options_view, mode_selector, model_selector) = if let Some(config_options) =
+            config_options_provider
+        {
+            let agent_server = self.agent.clone();
+            let fs = self.project.read(cx).fs().clone();
+            (
+                Some(cx.new(|cx| {
+                    ConfigOptionsView::new(config_options, agent_server, fs, window, cx)
+                })),
+                None,
+                None,
+            )
+        } else {
+            let model_selector = connection.model_selector(&session_id).map(|selector| {
+                let agent_server = self.agent.clone();
+                let fs = self.project.read(cx).fs().clone();
+                cx.new(|cx| {
+                    AcpModelSelectorPopover::new(
+                        selector,
+                        agent_server,
+                        fs,
+                        PopoverMenuHandle::default(),
+                        self.focus_handle(cx),
+                        window,
+                        cx,
+                    )
+                })
+            });
+            let mode_selector = connection
+                .session_modes(&session_id, cx)
+                .map(|session_modes| {
+                    let fs = self.project.read(cx).fs().clone();
+                    let focus_handle = self.focus_handle(cx);
+                    cx.new(|_cx| {
+                        ModeSelector::new(session_modes, self.agent.clone(), fs, focus_handle)
+                    })
+                });
+            (None, mode_selector, model_selector)
+        };
+
+        let mut subscriptions = vec![
+            cx.subscribe_in(&thread, window, Self::handle_thread_event),
+            cx.observe(&action_log, |_, _, cx| cx.notify()),
+            cx.subscribe_in(&entry_view_state, window, Self::handle_entry_view_event),
+        ];
+
+        let title_editor = if thread.update(cx, |thread, cx| thread.can_set_title(cx)) {
+            let editor = cx.new(|cx| {
+                let mut editor = Editor::single_line(window, cx);
+                editor.set_text(thread.read(cx).title(), window, cx);
+                editor
+            });
+            subscriptions.push(cx.subscribe_in(&editor, window, Self::handle_title_editor_event));
+            Some(editor)
+        } else {
+            None
+        };
+
+        let profile_selector: Option<Rc<agent::NativeAgentConnection>> =
+            connection.clone().downcast();
+        let profile_selector = profile_selector
+            .and_then(|native_connection| native_connection.thread(&session_id, cx))
+            .map(|native_thread| {
+                cx.new(|cx| {
+                    ProfileSelector::new(
+                        <dyn Fs>::global(cx),
+                        Arc::new(native_thread),
+                        self.focus_handle(cx),
+                        cx,
+                    )
+                })
+            });
+
+        self.thread_state = ThreadState::Active(ActiveThreadState::new(
+            thread,
+            workspace.clone(),
+            entry_view_state,
+            title_editor,
+            config_options_view,
+            mode_selector,
+            model_selector,
+            profile_selector,
+            list_state,
+            prompt_capabilities,
+            available_commands,
+            cached_user_commands,
+            cached_user_command_errors,
+            resumed_without_history,
+            resume_thread_metadata,
+            subscriptions,
+        ));
+
+        if self.focus_handle.contains_focused(window, cx) {
+            self.message_editor.focus_handle(cx).focus(window, cx);
+        }
+
+        cx.notify();
+    }
+
     fn initial_state(
         agent: Rc<dyn AgentServer>,
         resume_thread: Option<AgentSessionInfo>,
         workspace: WeakEntity<Workspace>,
         project: Entity<Project>,
-        prompt_capabilities: Rc<RefCell<PromptCapabilities>>,
-        available_commands: Rc<RefCell<Vec<acp::AvailableCommand>>>,
-        cached_user_commands: Rc<RefCell<HashMap<String, UserSlashCommand>>>,
-        cached_user_command_errors: Rc<RefCell<Vec<CommandLoadError>>>,
+        _prompt_capabilities: Rc<RefCell<PromptCapabilities>>,
+        _available_commands: Rc<RefCell<Vec<acp::AvailableCommand>>>,
+        _cached_user_commands: Rc<RefCell<HashMap<String, UserSlashCommand>>>,
+        _cached_user_command_errors: Rc<RefCell<Vec<CommandLoadError>>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> ThreadState {
@@ -670,6 +864,27 @@ impl AcpThreadView {
             telemetry::event!("Agent Thread Started", agent = connection.telemetry_id());
 
             let mut resumed_without_history = false;
+            if resume_thread.is_none() {
+                this.update_in(cx, |this, window, cx| {
+                    let session_list = connection
+                        .supports_session_history(cx)
+                        .then(|| connection.session_list(cx))
+                        .flatten();
+                    this.history.update(cx, |history, cx| {
+                        history.set_session_list(session_list, cx);
+                    });
+                    this.thread_state = ThreadState::Draft {
+                        connection: connection.clone(),
+                        cwd: fallback_cwd.as_ref().to_path_buf(),
+                    };
+                    if this.focus_handle.contains_focused(window, cx) {
+                        this.message_editor.focus_handle(cx).focus(window, cx);
+                    }
+                    cx.notify();
+                })
+                .ok();
+                return;
+            }
             let result = if let Some(resume) = resume_thread.clone() {
                 cx.update(|_, cx| {
                     let session_cwd = resume
@@ -728,171 +943,14 @@ impl AcpThreadView {
             this.update_in(cx, |this, window, cx| {
                 match result {
                     Ok(thread) => {
-                        let action_log = thread.read(cx).action_log().clone();
-
-                        prompt_capabilities.replace(thread.read(cx).prompt_capabilities());
-
-                        let entry_view_state = cx.new(|_| {
-                            EntryViewState::new(
-                                this.workspace.clone(),
-                                this.project.downgrade(),
-                                this.thread_store.clone(),
-                                this.history.downgrade(),
-                                this.prompt_store.clone(),
-                                prompt_capabilities.clone(),
-                                available_commands.clone(),
-                                cached_user_commands.clone(),
-                                cached_user_command_errors.clone(),
-                                this.agent.name(),
-                            )
-                        });
-
-                        let count = thread.read(cx).entries().len();
-                        let list_state = ListState::new(0, gpui::ListAlignment::Bottom, px(2048.0));
-                        entry_view_state.update(cx, |view_state, cx| {
-                            for ix in 0..count {
-                                view_state.sync_entry(ix, &thread, window, cx);
-                            }
-                            list_state.splice_focusable(
-                                0..0,
-                                (0..count).map(|ix| view_state.entry(ix)?.focus_handle(cx)),
-                            );
-                        });
-
-                        AgentDiff::set_active_thread(&workspace, thread.clone(), window, cx);
-
-                        let connection = thread.read(cx).connection().clone();
-                        let session_id = thread.read(cx).session_id().clone();
-                        let session_list = if connection.supports_session_history(cx) {
-                            connection.session_list(cx)
-                        } else {
-                            None
-                        };
-                        this.history.update(cx, |history, cx| {
-                            history.set_session_list(session_list, cx);
-                        });
-
-                        // Check for config options first
-                        // Config options take precedence over legacy mode/model selectors
-                        // (feature flag gating happens at the data layer)
-                        let config_options_provider =
-                            connection.session_config_options(&session_id, cx);
-
-                        let config_options_view;
-                        let mode_selector;
-                        let model_selector;
-                        if let Some(config_options) = config_options_provider {
-                            // Use config options - don't create mode_selector or model_selector
-                            let agent_server = this.agent.clone();
-                            let fs = this.project.read(cx).fs().clone();
-                            config_options_view = Some(cx.new(|cx| {
-                                ConfigOptionsView::new(config_options, agent_server, fs, window, cx)
-                            }));
-                            model_selector = None;
-                            mode_selector = None;
-                        } else {
-                            // Fall back to legacy mode/model selectors
-                            config_options_view = None;
-                            model_selector =
-                                connection.model_selector(&session_id).map(|selector| {
-                                    let agent_server = this.agent.clone();
-                                    let fs = this.project.read(cx).fs().clone();
-                                    cx.new(|cx| {
-                                        AcpModelSelectorPopover::new(
-                                            selector,
-                                            agent_server,
-                                            fs,
-                                            PopoverMenuHandle::default(),
-                                            this.focus_handle(cx),
-                                            window,
-                                            cx,
-                                        )
-                                    })
-                                });
-
-                            mode_selector =
-                                connection
-                                    .session_modes(&session_id, cx)
-                                    .map(|session_modes| {
-                                        let fs = this.project.read(cx).fs().clone();
-                                        let focus_handle = this.focus_handle(cx);
-                                        cx.new(|_cx| {
-                                            ModeSelector::new(
-                                                session_modes,
-                                                this.agent.clone(),
-                                                fs,
-                                                focus_handle,
-                                            )
-                                        })
-                                    });
-                        }
-
-                        let mut subscriptions = vec![
-                            cx.subscribe_in(&thread, window, Self::handle_thread_event),
-                            cx.observe(&action_log, |_, _, cx| cx.notify()),
-                            cx.subscribe_in(
-                                &entry_view_state,
-                                window,
-                                Self::handle_entry_view_event,
-                            ),
-                        ];
-
-                        let title_editor =
-                            if thread.update(cx, |thread, cx| thread.can_set_title(cx)) {
-                                let editor = cx.new(|cx| {
-                                    let mut editor = Editor::single_line(window, cx);
-                                    editor.set_text(thread.read(cx).title(), window, cx);
-                                    editor
-                                });
-                                subscriptions.push(cx.subscribe_in(
-                                    &editor,
-                                    window,
-                                    Self::handle_title_editor_event,
-                                ));
-                                Some(editor)
-                            } else {
-                                None
-                            };
-
-                        let profile_selector: Option<Rc<agent::NativeAgentConnection>> =
-                            connection.clone().downcast();
-                        let profile_selector = profile_selector
-                            .and_then(|native_connection| native_connection.thread(&session_id, cx))
-                            .map(|native_thread| {
-                                cx.new(|cx| {
-                                    ProfileSelector::new(
-                                        <dyn Fs>::global(cx),
-                                        Arc::new(native_thread),
-                                        this.focus_handle(cx),
-                                        cx,
-                                    )
-                                })
-                            });
-
-                        this.thread_state = ThreadState::Active(ActiveThreadState::new(
+                        this.activate_thread(
                             thread,
                             workspace.clone(),
-                            entry_view_state,
-                            title_editor,
-                            config_options_view,
-                            mode_selector,
-                            model_selector,
-                            profile_selector,
-                            list_state,
-                            prompt_capabilities,
-                            available_commands,
-                            cached_user_commands,
-                            cached_user_command_errors,
                             resumed_without_history,
                             resume_thread.clone(),
-                            subscriptions,
-                        ));
-
-                        if this.focus_handle.contains_focused(window, cx) {
-                            this.message_editor.focus_handle(cx).focus(window, cx);
-                        }
-
-                        cx.notify();
+                            window,
+                            cx,
+                        );
                     }
                     Err(err) => {
                         this.handle_load_error(err, window, cx);
@@ -1056,9 +1114,9 @@ impl AcpThreadView {
 
     pub fn title(&self, cx: &App) -> SharedString {
         match &self.thread_state {
-            ThreadState::Active(ActiveThreadState { .. }) | ThreadState::Unauthenticated { .. } => {
-                "New Thread".into()
-            }
+            ThreadState::Active(ActiveThreadState { .. })
+            | ThreadState::Unauthenticated { .. }
+            | ThreadState::Draft { .. } => "New Thread".into(),
             ThreadState::Loading(loading_view) => loading_view.read(cx).title.clone(),
             ThreadState::LoadError(error) => match error {
                 LoadError::Unsupported { .. } => format!("Upgrade {}", self.agent.name()).into(),
@@ -1334,8 +1392,93 @@ impl AcpThreadView {
         let agent = self.agent.clone();
         let login = self.login.clone();
 
-        if let Some(active) = self.as_active_thread_mut() {
-            active.send(message_editor, agent, login, window, cx);
+        match &mut self.thread_state {
+            ThreadState::Active(active) => {
+                active.send(message_editor, agent, login, window, cx);
+            }
+            ThreadState::Draft { connection, cwd } => {
+                if message_editor.read(cx).is_empty(cx) {
+                    return;
+                }
+                let connection = connection.clone();
+                let cwd = cwd.clone();
+                let project = self.project.clone();
+                let workspace = self.workspace.clone();
+                let agent = self.agent.clone();
+                let login = self.login.clone();
+                let resume_thread_metadata: Option<AgentSessionInfo> = None;
+
+                self.thread_state = ThreadState::Loading(cx.new(|_cx| LoadingView {
+                    title: "Starting…".into(),
+                    _load_task: Task::ready(()),
+                    _update_title_task: Task::ready(Ok(())),
+                }));
+
+                cx.spawn_in(window, async move |this, cx| {
+                    let task = cx
+                        .update(|_, cx| {
+                            connection
+                                .clone()
+                                .new_thread(project.clone(), cwd.as_path(), cx)
+                        })
+                        .log_err();
+                    let Some(task) = task else {
+                        return;
+                    };
+                    let thread = match task.await {
+                        Err(e) => match e.downcast::<acp_thread::AuthRequired>() {
+                            Ok(err) => {
+                                cx.update(|window, cx| {
+                                    Self::handle_auth_required(
+                                        this.clone(),
+                                        err,
+                                        agent,
+                                        connection,
+                                        window,
+                                        cx,
+                                    )
+                                })
+                                .log_err();
+                                return;
+                            }
+                            Err(err) => {
+                                this.update(cx, |this, cx| {
+                                    this.thread_state = ThreadState::LoadError(LoadError::Other(
+                                        format!("{:#}", err).into(),
+                                    ));
+                                    cx.notify();
+                                })
+                                .ok();
+                                return;
+                            }
+                        },
+                        Ok(thread) => thread,
+                    };
+
+                    this.update_in(cx, |this, window, cx| {
+                        this.activate_thread(
+                            thread,
+                            workspace.clone(),
+                            false,
+                            resume_thread_metadata,
+                            window,
+                            cx,
+                        );
+                        if let Some(active) = this.as_active_thread_mut() {
+                            active.send(
+                                message_editor.clone(),
+                                agent.clone(),
+                                login.clone(),
+                                window,
+                                cx,
+                            );
+                        }
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+            _ => {}
         }
     }
 
@@ -2146,6 +2289,117 @@ impl AcpThreadView {
         };
     }
 
+    fn rewind_to_message(&mut self, message_id: &UserMessageId, cx: &mut Context<Self>) {
+        if let Some(active) = self.as_active_thread_mut() {
+            active.rewind_to_message(message_id, cx);
+        };
+    }
+
+    fn spawn_in_terminal_panel(
+        &mut self,
+        command: String,
+        cwd: Option<PathBuf>,
+        terminal_to_stop: Option<Entity<acp_thread::Terminal>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+
+        let workspace_for_task = workspace.clone();
+
+        cx.spawn_in(window, async move |_this, cx| {
+            let terminal_panel = workspace_for_task
+                .read_with(cx, |workspace, cx| workspace.panel::<TerminalPanel>(cx));
+            let Some(terminal_panel) = terminal_panel else {
+                workspace_for_task.update(cx, |workspace, cx| {
+                    struct TerminalPanelUnavailableToast;
+                    workspace.show_toast(
+                        Toast::new(
+                            NotificationId::unique::<TerminalPanelUnavailableToast>(),
+                            "Terminal Panel is not available in this workspace",
+                        )
+                        .autohide(),
+                        cx,
+                    );
+                });
+                return;
+            };
+
+            workspace_for_task
+                .update_in(cx, |workspace, window, cx| {
+                    workspace.open_panel::<TerminalPanel>(window, cx);
+                })
+                .log_err();
+
+            let mut task = SpawnInTerminal::default();
+            let first_line = command.lines().next().unwrap_or("").trim();
+            let label = if first_line.is_empty() {
+                "AI Terminal".to_string()
+            } else {
+                format!("AI: {first_line}")
+            };
+            task.id = TaskId(format!("agent-terminal-panel-{}", uuid::Uuid::new_v4()));
+            task.label = label.clone();
+            task.full_label = label.clone();
+            task.command_label = command.clone();
+            task.command = Some(command);
+            task.args = Vec::new();
+            task.cwd = cwd;
+            task.use_new_terminal = true;
+            task.allow_concurrent_runs = true;
+            task.reveal = RevealStrategy::Always;
+            task.reveal_target = RevealTarget::Dock;
+            task.hide = HideStrategy::Never;
+            task.shell = Shell::System;
+
+            let spawned = terminal_panel.update_in(cx, |terminal_panel, window, cx| {
+                terminal_panel.spawn_task(&task, window, cx)
+            });
+
+            let spawn_result = match spawned {
+                Ok(task) => task.await.map(|_| ()),
+                Err(err) => Err(err),
+            };
+
+            match spawn_result {
+                Ok(()) => {
+                    if let Some(terminal) = terminal_to_stop {
+                        terminal.update(cx, |terminal, cx| {
+                            terminal.stop_by_user(cx);
+                        });
+                    }
+                    workspace_for_task.update(cx, |workspace, cx| {
+                        struct TerminalPanelOpenedToast;
+                        workspace.show_toast(
+                            Toast::new(
+                                NotificationId::unique::<TerminalPanelOpenedToast>(),
+                                "Started in Terminal Panel",
+                            )
+                            .autohide(),
+                            cx,
+                        );
+                    });
+                }
+                Err(err) => {
+                    workspace_for_task.update(cx, |workspace, cx| {
+                        struct TerminalPanelOpenFailedToast;
+                        workspace.show_toast(
+                            Toast::new(
+                                NotificationId::unique::<TerminalPanelOpenFailedToast>(),
+                                format!("Failed to start in Terminal Panel: {err}"),
+                            )
+                            .autohide(),
+                            cx,
+                        );
+                    });
+                }
+            };
+        })
+        .detach();
+    }
+
     fn render_entry(
         &self,
         entry_ix: usize,
@@ -2222,22 +2476,58 @@ impl AcpThreadView {
                     .children(rules_item)
                     .children(message.id.clone().and_then(|message_id| {
                         message.checkpoint.as_ref()?.show.then(|| {
+                            let entity = cx.entity();
                             h_flex()
                                 .px_3()
                                 .gap_2()
                                 .child(Divider::horizontal())
                                 .child(
-                                    Button::new("restore-checkpoint", "Restore Checkpoint")
-                                        .icon(IconName::Undo)
-                                        .icon_size(IconSize::XSmall)
-                                        .icon_position(IconPosition::Start)
-                                        .label_size(LabelSize::XSmall)
-                                        .icon_color(Color::Muted)
-                                        .color(Color::Muted)
-                                        .tooltip(Tooltip::text("Restores all files in the project to the content they had at this point in the conversation."))
-                                        .on_click(cx.listener(move |this, _, _window, cx| {
-                                            this.restore_checkpoint(&message_id, cx);
-                                        }))
+                                    PopoverMenu::new(("checkpoint-restore-menu", entry_ix))
+                                        .trigger(
+                                            Button::new("restore-checkpoint", "Restore Checkpoint")
+                                                .icon(IconName::Undo)
+                                                .icon_size(IconSize::XSmall)
+                                                .icon_position(IconPosition::Start)
+                                                .label_size(LabelSize::XSmall)
+                                                .icon_color(Color::Muted)
+                                                .color(Color::Muted)
+                                                .tooltip(Tooltip::text(
+                                                    "Choose whether to rewind the conversation only, or also restore project files to this point.",
+                                                )),
+                                        )
+                                        .menu(move |window, cx| {
+                                            let message_id = message_id.clone();
+                                            let entity = entity.clone();
+                                            Some(ContextMenu::build(window, cx, move |menu, _, cx| {
+                                                let rewind_only = ContextMenuEntry::new(
+                                                    "Rewind conversation (keep code)",
+                                                )
+                                                .handler({
+                                                    let entity = entity.clone();
+                                                    let message_id = message_id.clone();
+                                                    move |_, cx| {
+                                                        entity.update(cx, |this, cx| {
+                                                            this.rewind_to_message(&message_id, cx);
+                                                        });
+                                                    }
+                                                });
+
+                                                let restore_code = ContextMenuEntry::new(
+                                                    "Restore code + rewind conversation",
+                                                )
+                                                .handler({
+                                                    let entity = entity.clone();
+                                                    let message_id = message_id.clone();
+                                                    move |_, cx| {
+                                                        entity.update(cx, |this, cx| {
+                                                            this.restore_checkpoint(&message_id, cx);
+                                                        });
+                                                    }
+                                                });
+
+                                                menu.item(rewind_only).item(restore_code)
+                                            }))
+                                        })
                                 )
                                 .child(Divider::horizontal())
                         })
@@ -2730,6 +3020,29 @@ impl AcpThreadView {
             .into_any_element()
     }
 
+    fn should_show_raw_input_for_tool_call(
+        tool_call: &ToolCall,
+        is_propose_plan: bool,
+        is_terminal_tool: bool,
+        is_edit: bool,
+        has_image_content: bool,
+    ) -> bool {
+        if is_terminal_tool || is_edit || has_image_content {
+            return false;
+        }
+
+        // 系统级工具的 Raw Input 可能包含内部提示/策略信息，避免在 UI 中泄露；如需扩展在此处集中维护。
+        let should_hide_raw_input = is_propose_plan
+            || tool_call.content.iter().any(|content| {
+                matches!(
+                    content,
+                    ToolCallContent::Plan(_) | ToolCallContent::Clarification(_)
+                )
+            });
+
+        !should_hide_raw_input
+    }
+
     fn render_tool_call(
         &self,
         entry_ix: usize,
@@ -2749,6 +3062,10 @@ impl AcpThreadView {
             tool_call.status,
             ToolCallStatus::WaitingForConfirmation { .. }
         );
+        let is_propose_plan = tool_call
+            .tool_name
+            .as_ref()
+            .is_some_and(|name| name.as_ref() == acp_thread::PROPOSE_PLAN_TOOL_NAME);
         let is_terminal_tool = matches!(tool_call.kind, acp::ToolKind::Execute);
 
         let is_edit =
@@ -2774,14 +3091,21 @@ impl AcpThreadView {
                 && diff.read(cx).has_revealed_range(cx)
         });
 
-        let use_card_layout = needs_confirmation || is_edit || is_terminal_tool;
+        let use_card_layout = needs_confirmation || is_edit || is_terminal_tool || is_propose_plan;
 
         let has_image_content = tool_call.content.iter().any(|c| c.image().is_some());
         let is_collapsible = !tool_call.content.is_empty() && !needs_confirmation;
-        let is_open = needs_confirmation
+        let is_open = is_propose_plan
+            || needs_confirmation
             || matches!(&self.thread_state, ThreadState::Active(ActiveThreadState { expanded_tool_calls, .. }) if expanded_tool_calls.contains(&tool_call.id));
 
-        let should_show_raw_input = !is_terminal_tool && !is_edit && !has_image_content;
+        let should_show_raw_input = Self::should_show_raw_input_for_tool_call(
+            tool_call,
+            is_propose_plan,
+            is_terminal_tool,
+            is_edit,
+            has_image_content,
+        );
 
         let input_output_header = |label: SharedString| {
             Label::new(label)
@@ -3290,8 +3614,899 @@ impl AcpThreadView {
                 // Subagent threads are rendered by render_subagent_tool_call, not here
                 Empty.into_any_element()
             }
+            ToolCallContent::Plan(plan) => self.render_propose_plan_tool_call(plan, tool_call, cx),
+            ToolCallContent::Clarification(clarification) => {
+                self.render_clarification_tool_call(clarification, tool_call, cx)
+            }
         }
     }
+
+    fn render_clarification_tool_call(
+        &self,
+        clarification: &acp_thread::ClarificationContent,
+        tool_call: &ToolCall,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let tool_call_id = tool_call.id.clone();
+        let answered = self
+            .as_active_thread()
+            .and_then(|active| active.selected_clarification_answers.get(&tool_call_id))
+            .map(|m| m.values().filter(|v| !v.is_empty()).count())
+            .unwrap_or(0);
+        let required = clarification
+            .questions
+            .iter()
+            .filter(|q| !q.options.is_empty())
+            .count();
+        let can_submit = required == 0 || answered >= required;
+        let question_order = clarification
+            .questions
+            .iter()
+            .map(|q| q.question.clone())
+            .collect::<Vec<_>>();
+
+        v_flex()
+            .gap_3()
+            .p_3()
+            .bg(cx.theme().colors().editor_background)
+            .border_1()
+            .border_color(cx.theme().colors().border)
+            .rounded_md()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(Icon::new(IconName::Info).color(Color::Warning))
+                            .child(
+                                Label::new("Clarification Needed")
+                                    .size(LabelSize::Large)
+                                    .weight(gpui::FontWeight::BOLD),
+                            ),
+                    )
+                    .child(Label::new(format!("{}/{}", answered, required)).color(Color::Muted)),
+            )
+            .child(
+                v_flex()
+                    .gap_2()
+                    .children(clarification.questions.iter().map(|q| {
+                        let question_key = q.question.clone();
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_start()
+                                    .child(
+                                        Icon::new(IconName::Info)
+                                            .size(IconSize::Small)
+                                            .color(Color::Accent),
+                                    )
+                                    .child(Label::new(q.question.clone())),
+                            )
+                            .when(!q.options.is_empty(), |this| {
+                                this.child(h_flex().gap_2().flex_wrap().ml_6().children(
+                                    q.options.iter().map(|opt| {
+                                            let option_text = opt.clone();
+                                            let is_selected = self
+                                                .as_active_thread()
+                                            .and_then(|active| {
+                                                active
+                                                    .selected_clarification_answers
+                                                    .get(&tool_call_id)
+                                            })
+                                                .and_then(|m| m.get(&question_key))
+                                            .is_some_and(|v| v.iter().any(|x| x == &option_text));
+                                            Button::new(
+                                            SharedString::from(format!(
+                                                "opt-{}-{}",
+                                                q.question, opt
+                                            )),
+                                                opt.clone(),
+                                            )
+                                                .style(ButtonStyle::Filled)
+                                                .toggle_state(is_selected)
+                                                .selected_style(ButtonStyle::Tinted(TintColor::Accent))
+                                                .label_size(LabelSize::Small)
+                                                .on_click({
+                                                    let tool_call_id = tool_call_id.clone();
+                                                    let question_key = question_key.clone();
+                                                    cx.listener(move |this, _, _window, cx| {
+                                                        if let Some(active) = this.as_active_thread_mut() {
+                                                            let entry = active
+                                                                .selected_clarification_answers
+                                                                .entry(tool_call_id.clone())
+                                                                .or_default();
+                                                    let mut should_remove_key = false;
+                                                    {
+                                                        let selected = entry
+                                                            .entry(question_key.clone())
+                                                            .or_default();
+                                                        if let Some(ix) = selected
+                                                            .iter()
+                                                            .position(|v| v == &option_text)
+                                                        {
+                                                            selected.remove(ix);
+                                                            should_remove_key = selected.is_empty();
+                                                            } else {
+                                                            selected.push(option_text.clone());
+                                                        }
+                                                    }
+                                                    if should_remove_key {
+                                                        entry.remove(&question_key);
+                                                            }
+                                                            cx.notify();
+                                                        }
+                                                    })
+                                                })
+                                    }),
+                                ))
+                            })
+                    })),
+            )
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        Label::new("Select answers, then submit once to proceed.")
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .child(
+                        Button::new("submit-clarification", "Submit")
+                            .style(ButtonStyle::Filled)
+                            .disabled(!can_submit)
+                            .on_click({
+                                let tool_call_id = tool_call_id.clone();
+                                let question_order = question_order.clone();
+                                cx.listener(move |this, _, window, cx| {
+                                    let Some(active) = this.as_active_thread() else {
+                                        return;
+                                    };
+                                    let Some(answers) = active
+                                        .selected_clarification_answers
+                                        .get(&tool_call_id)
+                                        .cloned()
+                                    else {
+                                        return;
+                                    };
+                                    if answers.is_empty() {
+                                        return;
+                                    }
+                                    let mut lines = Vec::with_capacity(answers.len() + 1);
+                                    lines.push("Clarification answers:".to_string());
+                                    for q in &question_order {
+                                        let Some(selected) = answers.get(q) else {
+                                            continue;
+                                        };
+                                        if selected.is_empty() {
+                                            continue;
+                                        }
+                                        lines.push(format!("- {}: {}", q, selected.join(", ")));
+                                    }
+                                    let msg = lines.join("\n");
+                                    active.thread.update(cx, |thread, cx| {
+                                        let task = thread.send(vec![msg.into()], cx);
+                                        cx.spawn(async move |_, _cx| {
+                                            task.await.log_err();
+                                        })
+                                        .detach();
+                                    });
+                                    if let Some(active) = this.as_active_thread_mut() {
+                                        active.selected_clarification_answers.remove(&tool_call_id);
+                                        cx.notify();
+                                    }
+                                })
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_propose_plan_tool_call(
+        &self,
+        plan: &acp_thread::ProposePlanContent,
+        tool_call: &ToolCall,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        self.ensure_subagent_model_list_loaded(cx);
+        let show_build = tool_call
+            .tool_name
+            .as_ref()
+            .is_some_and(|name| name.as_ref() == acp_thread::PROPOSE_PLAN_TOOL_NAME);
+        let tool_call_id = tool_call.id.clone();
+        
+        let plan_card = v_flex()
+            .gap_3()
+            .p_3()
+            .bg(cx.theme().colors().editor_background)
+            .border_1()
+            .border_color(cx.theme().colors().border)
+            .rounded_md()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        Label::new("Proposed Plan")
+                            .size(LabelSize::Large)
+                            .weight(gpui::FontWeight::BOLD),
+                    )
+                    .when(show_build, |this| {
+                        this.child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .child(Icon::new(IconName::Info).color(Color::Warning))
+                                .child(Label::new("Waiting for approval").color(Color::Warning)),
+                        )
+                    }),
+            )
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(Label::new("Thinking Process").weight(gpui::FontWeight::BOLD))
+                    .child(
+                        Label::new(plan.thinking.clone())
+                            .color(Color::Muted)
+                            .size(LabelSize::Small),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(Label::new("Proposed Modules").weight(gpui::FontWeight::BOLD))
+                    .children(plan.proposed_modules.iter().map(|module| {
+                        v_flex()
+                            .gap_1()
+                            .p_2()
+                            .bg(cx.theme().colors().element_background)
+                            .rounded_sm()
+                            .child(
+                                Label::new(module.name.clone()).weight(gpui::FontWeight::SEMIBOLD),
+                            )
+                            .child(
+                                Label::new(module.description.clone())
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                            )
+                            .when(!module.dependencies.is_empty(), |this| {
+                                this.child(h_flex().gap_1().children(
+                                    module.dependencies.iter().map(|dep| {
+                                            div()
+                                                .bg(cx.theme().colors().element_selected)
+                                                .px_1()
+                                                .rounded_sm()
+                                                .child(
+                                                    Label::new(dep.clone())
+                                                        .size(LabelSize::XSmall)
+                                                    .color(Color::Accent),
+                                                )
+                                    }),
+                                ))
+                            })
+                    })),
+            )
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(Label::new("Risk Assessment").weight(gpui::FontWeight::BOLD))
+                    .child(
+                        Label::new(plan.risk_assessment.clone())
+                            .color(Color::Error)
+                            .size(LabelSize::Small),
+                    ),
+            );
+
+        let assignment_card = v_flex()
+            .gap_3()
+            .p_3()
+            .bg(cx.theme().colors().editor_background)
+            .border_1()
+            .border_color(cx.theme().colors().border)
+            .rounded_md()
+            .when_some(self.as_active_thread(), |this, active| {
+                let assignments_confirmed = active
+                    .confirmed_subagent_plan_assignments
+                    .contains(&tool_call_id);
+                let subagent_count = plan
+                    .proposed_modules
+                    .iter()
+                    .filter(|module| {
+                        matches!(
+                            self.effective_execution_tier(active, &tool_call_id, module),
+                            SubagentPlanAssignment::SubagentFast | SubagentPlanAssignment::SubagentDeep
+                        )
+                    })
+                    .count();
+                let can_confirm = subagent_count == 0 || subagent_count >= 2;
+
+                let tier_models = active
+                    .subagent_tier_models
+                    .get(&tool_call_id)
+                    .cloned()
+                    .unwrap_or_default();
+
+                this.child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            Label::new("Assignments")
+                                .size(LabelSize::Large)
+                                .weight(gpui::FontWeight::BOLD),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    Button::new(
+                                        SharedString::from(format!(
+                                            "confirm-assignments-{}",
+                                            tool_call_id
+                                        )),
+                                        if assignments_confirmed { "Edit" } else { "Confirm" },
+                                    )
+                                    .style(ButtonStyle::Filled)
+                                    .disabled(!can_confirm && !assignments_confirmed)
+                                    .tooltip(Tooltip::text(
+                                        "Subagents must be 0 or at least 2 tasks.",
+                                    ))
+                                    .on_click({
+                                        let tool_call_id = tool_call_id.clone();
+                                        cx.listener(move |this, _, _window, cx| {
+                                            if let Some(active) = this.as_active_thread_mut() {
+                                                if active
+                                                    .confirmed_subagent_plan_assignments
+                                                    .contains(&tool_call_id)
+                                                {
+                                                    active
+                                                        .confirmed_subagent_plan_assignments
+                                                        .remove(&tool_call_id);
+                                                } else {
+                                                    active
+                                                        .confirmed_subagent_plan_assignments
+                                                        .insert(tool_call_id.clone());
+                                                }
+                                                cx.notify();
+                                            }
+                                        })
+                                    }),
+                                )
+                                .child(
+                                    Button::new(
+                                        SharedString::from(format!("all-main-{}", tool_call_id)),
+                                        "All Main",
+                                    )
+                                    .style(ButtonStyle::Filled)
+                                    .disabled(assignments_confirmed)
+                                    .on_click({
+                                        let tool_call_id = tool_call_id.clone();
+                                        cx.listener(move |this, _, _window, cx| {
+                                            if let Some(active) = this.as_active_thread_mut() {
+                                                active
+                                                    .subagent_plan_assignments
+                                                    .remove(&tool_call_id);
+                                                cx.notify();
+                                            }
+                                        })
+                                    }),
+                                )
+                        .child(
+                            Button::new("build-plan", "Build Plan")
+                                .style(ButtonStyle::Filled)
+                                .icon(IconName::PlayFilled)
+                                        .disabled(!assignments_confirmed)
+                                .on_click({
+                                            let tool_call_id = tool_call_id.clone();
+                                    let plan = plan.clone();
+                                    cx.listener(move |this, _, window, cx| {
+                                                this.handle_build_plan(
+                                                    tool_call_id.clone(),
+                                                    plan.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            })
+                                        }),
+                                ),
+                        ),
+                )
+                .child(
+                    Label::new("Fast/Deep model selection is optional; if unset, subagents use the main model.")
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                )
+                .when(self.as_native_connection(cx).is_some(), |card| {
+                    let global = AgentSettings::get_global(cx).always_allow_tool_actions;
+                    let thread = active.thread.clone();
+                    let override_value = thread.read(cx).always_allow_tool_actions_override();
+                    let effective = override_value.unwrap_or(global);
+
+                    let tool_call_id_str = tool_call_id.to_string();
+                    let perm_button =
+                        |suffix: &'static str,
+                         label: &'static str,
+                         selected: bool,
+                         value: Option<bool>| {
+                            let thread = thread.clone();
+                            Button::new(
+                                SharedString::from(format!(
+                                    "cluster-tool-perms-{}-{}",
+                                    suffix, tool_call_id_str
+                                )),
+                                label,
+                            )
+                            .style(ButtonStyle::Filled)
+                            .toggle_state(selected)
+                            .selected_style(ButtonStyle::Tinted(TintColor::Accent))
+                            .label_size(LabelSize::Small)
+                            .disabled(assignments_confirmed)
+                            .on_click(cx.listener(move |_this, _, _window, cx| {
+                                // 仅影响当前对话的工具授权，不修改全局设置。
+                                thread.update(cx, |thread, cx| {
+                                    thread.set_always_allow_tool_actions_override(value, cx);
+                                });
+                            }))
+                        };
+
+                    card.child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Label::new("Local tool permissions:")
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                            )
+                            .child(perm_button("ask", "Require Allow", !effective, Some(false)))
+                            .child(perm_button(
+                                "follow",
+                                "Follow Global",
+                                override_value.is_none(),
+                                None,
+                            ))
+                            .child(perm_button(
+                                "managed",
+                                "Fully Managed",
+                                effective,
+                                Some(true),
+                            )),
+                    )
+                })
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    Label::new("Subagent (Fast) model:")
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted),
+                                )
+                                .child(self.render_subagent_tier_model_picker(
+                                    tool_call_id.clone(),
+                                    "subagent_fast".to_string(),
+                                    self.subagent_model_label(
+                                        active,
+                                        tier_models.fast_model_id.as_ref(),
+                                    ),
+                                    tier_models.fast_model_id.clone(),
+                                    assignments_confirmed,
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    Label::new("Subagent (Deep) model:")
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted),
+                                )
+                                .child(self.render_subagent_tier_model_picker(
+                                    tool_call_id.clone(),
+                                    "subagent_deep".to_string(),
+                                    self.subagent_model_label(
+                                        active,
+                                        tier_models.deep_model_id.as_ref(),
+                                    ),
+                                    tier_models.deep_model_id.clone(),
+                                    assignments_confirmed,
+                                    cx,
+                                )),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .children(plan.proposed_modules.iter().map(|module| {
+                            let tier = self.effective_execution_tier(active, &tool_call_id, module);
+                            v_flex()
+                                .gap_1()
+                                .p_2()
+                                .bg(cx.theme().colors().element_background)
+                                .rounded_sm()
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(Label::new(module.name.clone()))
+                                        .child(self.render_execution_tier_buttons(
+                                            tool_call_id.clone(),
+                                            module.name.clone(),
+                                            tier,
+                                            assignments_confirmed,
+                                            cx,
+                                        )),
+                                )
+                        })),
+                )
+            });
+
+        v_flex()
+            .gap_3()
+            .child(plan_card)
+            .when(show_build, |this| this.child(assignment_card))
+            .into_any_element()
+    }
+
+    fn ensure_subagent_model_list_loaded(&self, cx: &Context<Self>) {
+        let should_start = self.as_active_thread().is_some_and(|active| {
+            active.subagent_model_list.is_none() && !active.subagent_model_list_loading
+        });
+        if !should_start {
+            return;
+        }
+        let Some(active) = self.as_active_thread() else {
+            return;
+        };
+        let thread = active.thread.clone();
+        let session_id = thread.read(cx).session_id().clone();
+        let Some(selector) = thread.read(cx).connection().model_selector(&session_id) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let list_task = this
+                .update(cx, |this, cx| {
+                    let Some(active) = this.as_active_thread_mut() else {
+                        return None;
+                    };
+                    if active.subagent_model_list.is_some()
+                        || active.subagent_model_list_loading
+                    {
+                        return None;
+                    }
+                    active.subagent_model_list_loading = true;
+                    Some(selector.list_models(cx))
+                })
+                .ok()
+                .flatten();
+            let Some(list_task) = list_task else {
+                return;
+            };
+            let result = list_task.await;
+            this.update(cx, |this, cx| {
+                if let Some(active) = this.as_active_thread_mut() {
+                    active.subagent_model_list_loading = false;
+                    if let Ok(list) = result {
+                        active.subagent_model_list = Some(list);
+                    }
+                    cx.notify();
+                }
+            })
+            .log_err();
+        })
+        .detach();
+    }
+
+    fn subagent_model_label(
+        &self,
+        active: &ActiveThreadState,
+        model_id: Option<&String>,
+    ) -> SharedString {
+        let Some(model_id) = model_id else {
+            return "Follow parent model".into();
+        };
+        let model_list = self.flatten_model_list(active.subagent_model_list.as_ref());
+        let Some(model_info) = model_list
+            .iter()
+            .find(|model| model.id.to_string() == *model_id)
+        else {
+            return SharedString::from(model_id.clone());
+        };
+        SharedString::from(format!("{} ({})", model_info.name, model_info.id))
+    }
+
+    fn flatten_model_list(&self, list: Option<&AgentModelList>) -> Vec<AgentModelInfo> {
+        let Some(list) = list else {
+            return Vec::new();
+        };
+        match list {
+            AgentModelList::Flat(models) => models.clone(),
+            AgentModelList::Grouped(groups) => groups.values().flatten().cloned().collect(),
+        }
+    }
+
+    fn parse_execution_tier(&self, execution_tier: Option<&String>) -> SubagentPlanAssignment {
+        match execution_tier.map(|s| s.as_str()) {
+            Some("subagent_fast") => SubagentPlanAssignment::SubagentFast,
+            Some("subagent_deep") => SubagentPlanAssignment::SubagentDeep,
+            _ => SubagentPlanAssignment::Main,
+        }
+    }
+
+    fn effective_execution_tier(
+        &self,
+        active: &ActiveThreadState,
+        tool_call_id: &acp::ToolCallId,
+        module: &acp_thread::PlanModule,
+    ) -> SubagentPlanAssignment {
+        active
+            .subagent_plan_assignments
+            .get(tool_call_id)
+            .and_then(|m| m.get(&module.name))
+            .copied()
+            .unwrap_or_else(|| self.parse_execution_tier(module.execution_tier.as_ref()))
+    }
+
+    fn render_execution_tier_buttons(
+        &self,
+        tool_call_id: acp::ToolCallId,
+        module_name: String,
+        selected: SubagentPlanAssignment,
+        is_locked: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let button = |label: &'static str, tier: SubagentPlanAssignment| {
+            let is_selected = selected == tier;
+            let execution_tier = match tier {
+                SubagentPlanAssignment::Main => "main",
+                SubagentPlanAssignment::SubagentFast => "subagent_fast",
+                SubagentPlanAssignment::SubagentDeep => "subagent_deep",
+            };
+            Button::new(
+                SharedString::from(format!("tier-{}-{}-{}", tool_call_id, module_name, label)),
+                label,
+            )
+            .style(ButtonStyle::Filled)
+            .toggle_state(is_selected)
+            .selected_style(ButtonStyle::Tinted(TintColor::Accent))
+            .label_size(LabelSize::Small)
+            .disabled(is_locked)
+            .on_click({
+                let tool_call_id = tool_call_id.clone();
+                let module_name = module_name.clone();
+                let execution_tier = execution_tier.to_string();
+                cx.listener(move |this, _, window, cx| {
+                    window.dispatch_action(
+                        SetPlanModuleExecutionTier {
+                            tool_call_id: tool_call_id.to_string(),
+                            module_name: module_name.clone(),
+                            execution_tier: execution_tier.clone(),
+                        }
+                        .boxed_clone(),
+                        cx,
+                    );
+                    cx.notify();
+                })
+            })
+        };
+
+        h_flex()
+            .gap_1()
+            .child(button("Main", SubagentPlanAssignment::Main))
+            .child(button("Fast", SubagentPlanAssignment::SubagentFast))
+            .child(button("Deep", SubagentPlanAssignment::SubagentDeep))
+            .into_any_element()
+    }
+
+    fn render_subagent_tier_model_picker(
+        &self,
+        tool_call_id: acp::ToolCallId,
+        execution_tier: String,
+        current_label: SharedString,
+        selected_model_id: Option<String>,
+        is_locked: bool,
+        _cx: &Context<Self>,
+    ) -> AnyElement {
+        let is_model_ready = self.as_active_thread().is_some_and(|active| {
+            active.subagent_model_list.is_some() && !active.subagent_model_list_loading
+        });
+        let menu_handle = match &self.thread_state {
+            ThreadState::Active(ActiveThreadState {
+                subagent_model_menu_handle,
+                ..
+            }) => subagent_model_menu_handle.clone(),
+            _ => return div().into_any_element(),
+        };
+        let menu_options = self
+            .as_active_thread()
+            .map(|active| {
+                let mut options = Vec::new();
+                options.push((None, SharedString::from("Follow parent model")));
+                for model in self.flatten_model_list(active.subagent_model_list.as_ref()) {
+                    options.push((
+                        Some(model.id.to_string()),
+                        SharedString::from(format!("{} ({})", model.name, model.id)),
+                    ));
+                }
+                options
+            })
+            .unwrap_or_default();
+
+        PopoverMenu::new(ElementId::Name(
+            format!("subagent-tier-model-{}-{}", tool_call_id, execution_tier).into(),
+        ))
+        .with_handle(menu_handle)
+        .trigger(
+            Button::new(
+                SharedString::from(format!(
+                    "subagent-tier-model-trigger-{}-{}",
+                    tool_call_id, execution_tier
+                )),
+                current_label,
+            )
+            .icon(IconName::ChevronDown)
+            .icon_size(IconSize::XSmall)
+            .icon_color(Color::Muted)
+            .label_size(LabelSize::Small)
+            .disabled(is_locked || !is_model_ready),
+        )
+        .menu(move |window, cx| {
+            let tool_call_id = tool_call_id.clone();
+            let execution_tier = execution_tier.clone();
+            let selected_model_id = selected_model_id.clone();
+            let options = menu_options.clone();
+            Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
+                for (model_id, display_name) in options.iter() {
+                    let is_selected = model_id.as_ref() == selected_model_id.as_ref();
+                    let model_id = model_id.clone();
+                    let display_name = display_name.clone();
+                    let tool_call_id = tool_call_id.clone();
+                    let execution_tier = execution_tier.clone();
+                    menu = menu.toggleable_entry(
+                        display_name,
+                        is_selected,
+                        IconPosition::End,
+                        None,
+                        move |window, cx| {
+                            window.dispatch_action(
+                                SelectSubagentTierModel {
+                                    tool_call_id: tool_call_id.to_string(),
+                                    execution_tier: execution_tier.clone(),
+                                    model_id: model_id.clone(),
+                                }
+                                .boxed_clone(),
+                                cx,
+                            );
+                        },
+                    );
+                }
+                menu
+            }))
+            })
+            .into_any_element()
+    }
+
+    fn handle_build_plan(
+        &mut self,
+        tool_call_id: acp::ToolCallId,
+        plan: acp_thread::ProposePlanContent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(active) = self.as_active_thread() {
+            let is_confirmed = active
+                .confirmed_subagent_plan_assignments
+                .contains(&tool_call_id);
+            if !is_confirmed {
+                return;
+            }
+            let first_step = plan
+                .proposed_modules
+                .first()
+                .map(|m| m.name.clone())
+                .unwrap_or_else(|| "Step 1".to_string());
+            let tier_models = active
+                .subagent_tier_models
+                .get(&tool_call_id)
+                .cloned()
+                .unwrap_or_default();
+            let subagent_tasks =
+                Self::build_subagent_task_json(&plan.proposed_modules, &tier_models, |m| {
+                    self.effective_execution_tier(active, &tool_call_id, m)
+                });
+            // 子代理规则：必须是 2+ 个独立任务才允许派发，单任务由主线程自己做。
+            let subagent_payload = if subagent_tasks.len() >= 2 {
+                Some(serde_json::json!({ "tasks": subagent_tasks }))
+            } else {
+                None
+            };
+            active.thread.update(cx, |thread, cx| {
+                thread.set_plan_from_propose_plan(plan, cx);
+                let mut msg = format!(
+                    "Plan approved.\n\nStart with: {}\n\nWork step-by-step. After finishing the current step, stop and wait for my confirmation to proceed.",
+                    first_step
+                );
+                if let Some(payload) = subagent_payload {
+                    let payload_text = match serde_json::to_string_pretty(&payload) {
+                        Ok(text) => text,
+                        Err(err) => {
+                            log::error!("Failed to build subagent payload JSON: {}", err);
+                            "{}".to_string()
+                        }
+                    };
+                    // 并行建议：主线程继续推进关键主线工作，同时用子代理并行处理独立模块。
+                    msg.push_str("\n\nPARALLEL WORK (recommended):\n- Continue the main-thread work for the current step yourself (scaffolding, integration, and decisions).\n- In parallel, use the subagent tool with the JSON below to handle ONLY the delegated modules.\n- Do NOT drop tasks.\n- If spawning all tasks at once is rejected due to parallel subagent limits, split the tasks into batches and call the subagent tool multiple times until all tasks have been dispatched.\n\nSubagent tool JSON input:\n```json\n");
+                    msg.push_str(&payload_text);
+                    msg.push_str("\n```");
+                } else {
+                    // 子代理任务不足 2 个时不派发，按 cluster mode 规范由主线程自行完成。
+                    msg.push_str("\n\nNote: No subagent tasks were dispatched (requires 2+ parallel tasks). Proceed in the main thread.");
+                }
+                let task = thread.send(vec![msg.into()], cx);
+                cx.spawn(async move |_, _cx| {
+                    task.await.log_err();
+                })
+                .detach();
+            });
+            if let Some(active) = self.as_active_thread_mut() {
+                active.subagent_plan_assignments.remove(&tool_call_id);
+                active.subagent_tier_models.remove(&tool_call_id);
+                active
+                    .confirmed_subagent_plan_assignments
+                    .remove(&tool_call_id);
+                cx.notify();
+            }
+        }
+    }
+
+fn build_subagent_task_json(
+    modules: &[acp_thread::PlanModule],
+    tier_models: &SubagentTierModels,
+    mut tier_for: impl FnMut(&acp_thread::PlanModule) -> SubagentPlanAssignment,
+) -> Vec<serde_json::Value> {
+    let mut tasks = Vec::new();
+    for module in modules {
+        let tier = tier_for(module);
+        let model_id = match tier {
+            SubagentPlanAssignment::Main => None,
+            SubagentPlanAssignment::SubagentFast => tier_models.fast_model_id.clone(),
+            SubagentPlanAssignment::SubagentDeep => tier_models.deep_model_id.clone(),
+        };
+        if matches!(tier, SubagentPlanAssignment::Main) {
+            continue;
+        }
+        let dependencies = if module.dependencies.is_empty() {
+            "None".to_string()
+        } else {
+            module.dependencies.join(", ")
+        };
+        tasks.push(serde_json::json!({
+            "label": module.name,
+            "task_prompt": format!(
+                "Work on module: {}.\nDescription: {}\nDependencies: {}",
+                module.name,
+                module.description,
+                dependencies
+            ),
+            "summary_prompt": "Summarize what you did, key files changed, and remaining work.",
+            "context_low_prompt": "Context low: stop and summarize progress so far and what remains.",
+            "model_id": model_id,
+        }));
+    }
+    tasks
+}
 
     fn render_subagent_tool_call(
         &self,
@@ -4648,6 +5863,9 @@ impl AcpThreadView {
             .and_then(|s| s.strip_suffix("\n```"))
             .unwrap_or(&command_source);
 
+        let run_in_terminal_panel_command = command_content.trim_end().to_string();
+        let run_in_terminal_panel_cwd = terminal_data.working_dir().clone();
+
         let command_element =
             self.render_collapsible_command(false, command_content, &tool_call.id, cx);
 
@@ -4674,6 +5892,30 @@ impl AcpThreadView {
                             .color(Color::Muted),
                     ),
             )
+            .when(!run_in_terminal_panel_command.trim().is_empty(), |header| {
+                let cmd = run_in_terminal_panel_command.clone();
+                let cwd = run_in_terminal_panel_cwd.clone();
+                let terminal = terminal.clone();
+                header.child(
+                    IconButton::new(
+                        ("run-in-terminal-panel", terminal.entity_id()),
+                        IconName::Terminal,
+                    )
+                    .shape(IconButtonShape::Square)
+                    .icon_size(IconSize::Small)
+                    .icon_color(Color::Muted)
+                    .tooltip(Tooltip::text("Run in Terminal Panel…"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.spawn_in_terminal_panel(
+                            cmd.clone(),
+                            cwd.clone(),
+                            Some(terminal.clone()),
+                            window,
+                            cx,
+                        );
+                    })),
+                )
+            })
             .when(!command_finished, |header| {
                 header
                     .gap_1p5()
@@ -5484,11 +6726,13 @@ impl AcpThreadView {
         window: &mut Window,
         cx: &Context<Self>,
     ) -> impl IntoElement {
+        let thread = self.as_active_thread().map(|active| active.thread.clone());
         v_flex()
             .id("plan_items_list")
             .max_h_40()
             .overflow_y_scroll()
             .children(plan.entries.iter().enumerate().flat_map(|(index, entry)| {
+                let thread = thread.clone();
                 let element = h_flex()
                     .py_1()
                     .px_2()
@@ -5532,6 +6776,33 @@ impl AcpThreadView {
                                 plan_label_markdown_style(&entry.status, window, cx),
                             )),
                     );
+
+                let element = element.child(h_flex().gap_1().when_some(thread, |this, thread| {
+                            let status = entry.status.clone();
+                            match status {
+                                acp::PlanEntryStatus::Pending => this.child(
+                                    IconButton::new(("plan-start", index), IconName::PlayFilled)
+                                        .icon_size(IconSize::Small)
+                                        .tooltip(Tooltip::text("Start this step"))
+                                        .on_click(cx.listener(move |_, _, _window, cx| {
+                                            thread.update(cx, |thread, cx| {
+                                                thread.set_plan_entry_in_progress(index, cx);
+                                            });
+                                        })),
+                                ),
+                                acp::PlanEntryStatus::InProgress => this.child(
+                                    IconButton::new(("plan-done", index), IconName::Check)
+                                        .icon_size(IconSize::Small)
+                                        .tooltip(Tooltip::text("Mark done and advance"))
+                                        .on_click(cx.listener(move |_, _, _window, cx| {
+                                            thread.update(cx, |thread, cx| {
+                                                thread.complete_plan_entry_and_advance(index, cx);
+                                            });
+                                        })),
+                                ),
+                                _ => this,
+                            }
+                }));
 
                 Some(element)
             }))
@@ -6204,6 +7475,7 @@ impl AcpThreadView {
 
         let enable_editor = match self.thread_state {
             ThreadState::Active(ActiveThreadState { .. }) => true,
+            ThreadState::Draft { .. } => true,
             ThreadState::Loading { .. }
             | ThreadState::Unauthenticated { .. }
             | ThreadState::LoadError(..) => false,
@@ -6773,6 +8045,55 @@ impl AcpThreadView {
     ) {
         if let Some(active) = self.as_active_thread_mut() {
             active.handle_select_permission_granularity(action, cx);
+        }
+    }
+
+    fn handle_set_plan_module_execution_tier(
+        &mut self,
+        action: &SetPlanModuleExecutionTier,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tool_call_id = acp::ToolCallId::new(action.tool_call_id.clone());
+        if let Some(active) = self.as_active_thread_mut() {
+            let tier = match action.execution_tier.as_str() {
+                "subagent_fast" => SubagentPlanAssignment::SubagentFast,
+                "subagent_deep" => SubagentPlanAssignment::SubagentDeep,
+                _ => SubagentPlanAssignment::Main,
+            };
+            active
+                .subagent_plan_assignments
+                .entry(tool_call_id.clone())
+                .or_default()
+                .insert(action.module_name.clone(), tier);
+            active
+                .confirmed_subagent_plan_assignments
+                .remove(&tool_call_id);
+            cx.notify();
+        }
+    }
+
+    fn handle_select_subagent_tier_model(
+        &mut self,
+        action: &SelectSubagentTierModel,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tool_call_id = acp::ToolCallId::new(action.tool_call_id.clone());
+        if let Some(active) = self.as_active_thread_mut() {
+            let entry = active
+                .subagent_tier_models
+                .entry(tool_call_id.clone())
+                .or_default();
+            match action.execution_tier.as_str() {
+                "subagent_fast" => entry.fast_model_id = action.model_id.clone(),
+                "subagent_deep" => entry.deep_model_id = action.model_id.clone(),
+                _ => {}
+            }
+            active
+                .confirmed_subagent_plan_assignments
+                .remove(&tool_call_id);
+            cx.notify();
         }
     }
 
@@ -8519,6 +9840,7 @@ impl Focusable for AcpThreadView {
             ThreadState::Active(ActiveThreadState { .. }) => {
                 self.active_editor(cx).focus_handle(cx)
             }
+            ThreadState::Draft { .. } => self.message_editor.focus_handle(cx),
             ThreadState::Loading { .. }
             | ThreadState::LoadError(_)
             | ThreadState::Unauthenticated { .. } => self.focus_handle.clone(),
@@ -8568,6 +9890,8 @@ impl Render for AcpThreadView {
             .on_action(cx.listener(Self::reject_once))
             .on_action(cx.listener(Self::handle_authorize_tool_call))
             .on_action(cx.listener(Self::handle_select_permission_granularity))
+            .on_action(cx.listener(Self::handle_set_plan_module_execution_tier))
+            .on_action(cx.listener(Self::handle_select_subagent_tier_model))
             .on_action(cx.listener(Self::open_permission_dropdown))
             .on_action(cx.listener(Self::open_add_context_menu))
             .on_action(cx.listener(|this, _: &ToggleThinkingMode, _window, cx| {
@@ -8737,6 +10061,10 @@ impl Render for AcpThreadView {
                     .flex_1()
                     .child(self.render_recent_history(cx))
                     .into_any(),
+                ThreadState::Draft { .. } => v_flex()
+                    .flex_1()
+                    .child(self.render_recent_history(cx))
+                    .into_any(),
                 ThreadState::LoadError(e) => v_flex()
                     .flex_1()
                     .size_full()
@@ -8850,6 +10178,50 @@ pub(crate) mod tests {
     use workspace::Item;
 
     use super::*;
+
+    #[test]
+    fn test_build_subagent_task_json_keeps_all_non_main_modules() {
+        // 选择 2 个可并行模块时，必须生成 2 个子代理任务，避免只派发 1 个。
+        let modules = vec![
+            acp_thread::PlanModule {
+                name: "A".to_string(),
+                description: "da".to_string(),
+                dependencies: vec![],
+                execution_tier: None,
+            },
+            acp_thread::PlanModule {
+                name: "B".to_string(),
+                description: "db".to_string(),
+                dependencies: vec!["A".to_string()],
+                execution_tier: None,
+            },
+            acp_thread::PlanModule {
+                name: "C".to_string(),
+                description: "dc".to_string(),
+                dependencies: vec![],
+                execution_tier: None,
+            },
+        ];
+
+        let tier_models = SubagentTierModels {
+            fast_model_id: Some("p1/m1".to_string()),
+            deep_model_id: Some("p2/m2".to_string()),
+        };
+
+        let tasks = AcpThreadView::build_subagent_task_json(&modules, &tier_models, |m| {
+            match m.name.as_str() {
+                "A" => SubagentPlanAssignment::SubagentFast,
+                "B" => SubagentPlanAssignment::SubagentDeep,
+                _ => SubagentPlanAssignment::Main,
+            }
+        });
+
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0]["label"], "A");
+        assert_eq!(tasks[0]["model_id"], "p1/m1");
+        assert_eq!(tasks[1]["label"], "B");
+        assert_eq!(tasks[1]["model_id"], "p2/m2");
+    }
 
     #[gpui::test]
     async fn test_drop(cx: &mut TestAppContext) {

@@ -172,6 +172,33 @@ pub struct SelectPermissionGranularity {
     pub index: usize,
 }
 
+/// 设置 Plan 模块的执行档位（main/subagent_fast/subagent_deep）。
+#[derive(Clone, PartialEq, Deserialize, JsonSchema, Action)]
+#[action(namespace = agent)]
+#[serde(deny_unknown_fields)]
+pub struct SetPlanModuleExecutionTier {
+    /// 对应的工具调用 ID。
+    pub tool_call_id: String,
+    /// 对应的模块名称。
+    pub module_name: String,
+    /// 执行档位：main/subagent_fast/subagent_deep
+    pub execution_tier: String,
+}
+
+/// 设置子代理档位对应的模型（快/深），为空表示跟随主线程模型。
+#[derive(Clone, PartialEq, Deserialize, JsonSchema, Action)]
+#[action(namespace = agent)]
+#[serde(deny_unknown_fields)]
+pub struct SelectSubagentTierModel {
+    /// 对应的工具调用 ID。
+    pub tool_call_id: String,
+    /// 档位：subagent_fast/subagent_deep
+    pub execution_tier: String,
+    /// 选中的模型 ID，None 表示跟随主线程模型。
+    pub model_id: Option<String>,
+}
+
+
 /// Creates a new conversation thread, optionally based on an existing thread.
 #[derive(Default, Clone, PartialEq, Deserialize, JsonSchema, Action)]
 #[action(namespace = agent)]

@@ -313,6 +313,10 @@ pub fn deploy_context_menu(
                     !has_git_repo,
                     "View File History",
                     Box::new(git::FileHistory),
+                )
+                .action(
+                    "View File History",
+                    Box::new(local_history::OpenLocalHistory),
                 );
             match focus {
                 Some(focus) => builder.context(focus),

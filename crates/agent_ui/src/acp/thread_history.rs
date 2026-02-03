@@ -30,6 +30,7 @@ fn thread_title(entry: &AgentSessionInfo) -> &SharedString {
 pub struct AcpThreadHistory {
     session_list: Option<Rc<dyn AgentSessionList>>,
     sessions: Vec<AgentSessionInfo>,
+    cwd_filter: Option<std::path::PathBuf>,
     scroll_handle: UniformListScrollHandle,
     selected_index: usize,
     hovered_index: Option<usize>,
@@ -99,6 +100,7 @@ impl AcpThreadHistory {
         let mut this = Self {
             session_list: None,
             sessions: Vec::new(),
+            cwd_filter: None,
             scroll_handle,
             selected_index: 0,
             hovered_index: None,
@@ -116,6 +118,13 @@ impl AcpThreadHistory {
         };
         this.set_session_list(session_list, cx);
         this
+    }
+
+    pub fn set_cwd_filter(&mut self, cwd: Option<std::path::PathBuf>, cx: &mut Context<Self>) {
+        if self.cwd_filter != cwd {
+            self.cwd_filter = cwd;
+            self.refresh_sessions(true, cx);
+        }
     }
 
     fn update_visible_items(&mut self, preserve_selected_item: bool, cx: &mut Context<Self>) {
@@ -259,6 +268,7 @@ impl AcpThreadHistory {
             self.update_visible_items(preserve_selected_item, cx);
             return;
         };
+        let cwd_filter = self.cwd_filter.clone();
 
         self._update_task = cx.spawn(async move |this, cx| {
             let mut cursor: Option<String> = None;
@@ -267,6 +277,7 @@ impl AcpThreadHistory {
             loop {
                 let request = AgentSessionListRequest {
                     cursor: cursor.clone(),
+                    cwd: cwd_filter.clone(),
                     ..Default::default()
                 };
                 let task = cx.update(|cx| session_list.list_sessions(request, cx));

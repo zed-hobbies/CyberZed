@@ -3,7 +3,12 @@ Param(
     [Parameter()][Alias('i')][switch]$Install,
     [Parameter()][Alias('h')][switch]$Help,
     [Parameter()][Alias('a')][string]$Architecture,
-    [Parameter()][string]$Name
+    [Parameter()][string]$Name,
+    [Parameter()][string]$OutputDir,
+    [Parameter()][string]$CargoTargetDir,
+    [Parameter()][string]$InnoDirRoot,
+    [Parameter()][string]$VsDevShellPath,
+    [Parameter()][string]$InnoSetupPath
 )
 
 . "$PSScriptRoot/lib/workspace.ps1"
@@ -26,8 +31,6 @@ $Architecture = if ($Architecture) {
     $OSArchitecture
 }
 
-$CargoOutDir = "./target/$Architecture-pc-windows-msvc/release"
-
 function Get-VSArch {
     param(
         [string]$Arch
@@ -39,11 +42,73 @@ function Get-VSArch {
     }
 }
 
-Push-Location
-& "C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\Tools\Launch-VsDevShell.ps1" -Arch (Get-VSArch -Arch $Architecture) -HostArch (Get-VSArch -Arch $OSArchitecture)
-Pop-Location
+function Find-VsDevShell {
+    param(
+        [string]$ProvidedPath
+    )
+
+    if ($ProvidedPath -and (Test-Path $ProvidedPath)) {
+        return $ProvidedPath
+    }
+
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+    if (Test-Path $vswhere) {
+        $installPath = & $vswhere -latest -property installationPath
+        if ($installPath) {
+            $candidate = Join-Path $installPath "Common7\Tools\Launch-VsDevShell.ps1"
+            if (Test-Path $candidate) {
+                return $candidate
+            }
+        }
+    }
+
+    $fallback = "C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\Tools\Launch-VsDevShell.ps1"
+    if (Test-Path $fallback) {
+        return $fallback
+    }
+
+    throw "无法定位 Launch-VsDevShell.ps1，请传入 -VsDevShellPath 指向你的 VS 安装目录里的 Common7\\Tools\\Launch-VsDevShell.ps1"
+}
+
+function Find-InnoSetupIscc {
+    param(
+        [string]$ProvidedPath
+    )
+
+    if ($ProvidedPath -and (Test-Path $ProvidedPath)) {
+        return $ProvidedPath
+    }
+
+    $cmd = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
+    if ($cmd) {
+        return $cmd.Source
+    }
+
+    $userInstall = "$env:LOCALAPPDATA\\Programs\\Inno Setup 6\\ISCC.exe"
+    if (Test-Path $userInstall) {
+        return $userInstall
+    }
+
+    $fallback = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+    if (Test-Path $fallback) {
+        return $fallback
+    }
+
+    throw "未找到 Inno Setup (ISCC.exe)。请先安装 Inno Setup，或传入 -InnoSetupPath 指向 ISCC.exe"
+}
 
 $target = "$Architecture-pc-windows-msvc"
+
+$cargoRoot = if ($CargoTargetDir) { $CargoTargetDir } elseif ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "./target" }
+if ($CargoTargetDir) {
+    $env:CARGO_TARGET_DIR = $CargoTargetDir
+}
+$CargoOutDir = "$cargoRoot/$target/release"
+
+Push-Location
+$vsDevShell = Find-VsDevShell -ProvidedPath $VsDevShellPath
+& $vsDevShell -Arch (Get-VSArch -Arch $Architecture) -HostArch (Get-VSArch -Arch $OSArchitecture)
+Pop-Location
 
 if ($Help) {
     Write-Output "Usage: test.ps1 [-Install] [-Help]"
@@ -103,9 +168,9 @@ function BuildZedAndItsFriends {
     Write-Output "Building Zed and its friends, for channel: $channel"
     # Build zed.exe, cli.exe and auto_update_helper.exe
     cargo build --release --package zed --package cli --package auto_update_helper --target $target
-    Copy-Item -Path ".\$CargoOutDir\zed.exe" -Destination "$innoDir\Zed.exe" -Force
-    Copy-Item -Path ".\$CargoOutDir\cli.exe" -Destination "$innoDir\cli.exe" -Force
-    Copy-Item -Path ".\$CargoOutDir\auto_update_helper.exe" -Destination "$innoDir\auto_update_helper.exe" -Force
+    Copy-Item -Path (Join-Path $CargoOutDir "zed.exe") -Destination "$innoDir\Zed.exe" -Force
+    Copy-Item -Path (Join-Path $CargoOutDir "cli.exe") -Destination "$innoDir\cli.exe" -Force
+    Copy-Item -Path (Join-Path $CargoOutDir "auto_update_helper.exe") -Destination "$innoDir\auto_update_helper.exe" -Force
     # Build explorer_command_injector.dll
     switch ($channel) {
         "stable" {
@@ -118,7 +183,7 @@ function BuildZedAndItsFriends {
             cargo build --release --package explorer_command_injector --target $target
         }
     }
-    Copy-Item -Path ".\$CargoOutDir\explorer_command_injector.dll" -Destination "$innoDir\zed_explorer_command_injector.dll" -Force
+    Copy-Item -Path (Join-Path $CargoOutDir "explorer_command_injector.dll") -Destination "$innoDir\zed_explorer_command_injector.dll" -Force
 }
 
 function BuildRemoteServer {
@@ -126,14 +191,14 @@ function BuildRemoteServer {
     cargo build --release --package remote_server --target $target
 
     # Create zipped remote server binary
-    $remoteServerSrc = (Resolve-Path ".\$CargoOutDir\remote_server.exe").Path
+    $remoteServerSrc = (Resolve-Path (Join-Path $CargoOutDir "remote_server.exe")).Path
 
     if ($env:CI) {
         Write-Output "Code signing remote_server.exe"
         & "$innoDir\sign.ps1" $remoteServerSrc
     }
 
-    $remoteServerDst = "$env:ZED_WORKSPACE\target\zed-remote-server-windows-$Architecture.zip"
+    $remoteServerDst = "$(Resolve-Path $script:outputDir)\zed-remote-server-windows-$Architecture.zip"
     Write-Output "Compressing remote_server to $remoteServerDst"
     Compress-Archive -Path $remoteServerSrc -DestinationPath $remoteServerDst -Force
 
@@ -142,14 +207,14 @@ function BuildRemoteServer {
 
 function ZipZedAndItsFriendsDebug {
     $items = @(
-        ".\$CargoOutDir\zed.pdb",
-        ".\$CargoOutDir\cli.pdb",
-        ".\$CargoOutDir\auto_update_helper.pdb",
-        ".\$CargoOutDir\explorer_command_injector.pdb",
-        ".\$CargoOutDir\remote_server.pdb"
+        (Join-Path $CargoOutDir "zed.pdb"),
+        (Join-Path $CargoOutDir "cli.pdb"),
+        (Join-Path $CargoOutDir "auto_update_helper.pdb"),
+        (Join-Path $CargoOutDir "explorer_command_injector.pdb"),
+        (Join-Path $CargoOutDir "remote_server.pdb")
     )
 
-    Compress-Archive -Path $items -DestinationPath ".\$CargoOutDir\zed-$env:RELEASE_VERSION-$env:ZED_RELEASE_CHANNEL.dbg.zip" -Force
+    Compress-Archive -Path $items -DestinationPath (Join-Path $CargoOutDir "zed-$env:RELEASE_VERSION-$env:ZED_RELEASE_CHANNEL.dbg.zip") -Force
 }
 
 
@@ -314,12 +379,12 @@ function BuildInstaller {
     # Windows runner 2022 default has iscc in PATH, https://github.com/actions/runner-images/blob/main/images/windows/Windows2022-Readme.md
     # Currently, we are using Windows 2022 runner.
     # Windows runner 2025 doesn't have iscc in PATH for now, https://github.com/actions/runner-images/issues/11228
-    $innoSetupPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+    $innoSetupPath = Find-InnoSetupIscc -ProvidedPath $InnoSetupPath
 
     $definitions = @{
         "AppId"          = $appId
         "AppIconName"    = $appIconName
-        "OutputDir"      = "$env:ZED_WORKSPACE\target"
+        "OutputDir"      = "$(Resolve-Path $script:outputDir)"
         "AppSetupName"   = $appSetupName
         "AppName"        = $appName
         "AppDisplayName" = $appDisplayName
@@ -361,7 +426,14 @@ function BuildInstaller {
 }
 
 ParseZedWorkspace
-$innoDir = "$env:ZED_WORKSPACE\inno\$Architecture"
+$script:outputDir = if ($OutputDir) { $OutputDir } else { "$env:ZED_WORKSPACE\target" }
+New-Item -Path $script:outputDir -ItemType Directory -Force | Out-Null
+$script:outputDir = (Resolve-Path $script:outputDir).Path
+
+$innoRoot = if ($InnoDirRoot) { $InnoDirRoot } else { "$env:ZED_WORKSPACE\inno" }
+New-Item -Path $innoRoot -ItemType Directory -Force | Out-Null
+$innoRoot = (Resolve-Path $innoRoot).Path
+$innoDir = "$innoRoot\$Architecture"
 $debugArchive = "$CargoOutDir\zed-$env:RELEASE_VERSION-$env:ZED_RELEASE_CHANNEL.dbg.zip"
 $debugStoreKey = "$env:ZED_RELEASE_CHANNEL/zed-$env:RELEASE_VERSION-$env:ZED_RELEASE_CHANNEL.dbg.zip"
 

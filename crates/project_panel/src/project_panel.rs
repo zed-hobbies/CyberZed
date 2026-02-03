@@ -1098,7 +1098,7 @@ impl ProjectPanel {
                     || (settings.hide_root && visible_worktrees_count == 1));
             let should_show_compare = !is_dir && self.file_abs_paths_to_diff(cx).is_some();
 
-            let has_git_repo = !is_dir && {
+            let _has_git_repo = !is_dir && {
                 let project_path = project::ProjectPath {
                     worktree_id,
                     path: entry.path.clone(),
@@ -1172,9 +1172,11 @@ impl ProjectPanel {
                                     Box::new(git::RestoreFile { skip_prompt: false }),
                                 )
                             })
-                            .when(has_git_repo, |menu| {
-                                menu.separator()
-                                    .action("View File History", Box::new(git::FileHistory))
+                            .when(!is_dir, |menu| {
+                                menu.separator().action(
+                                    "View File History",
+                                    Box::new(local_history::OpenLocalHistory),
+                                )
                             })
                             .when(!should_hide_rename, |menu| {
                                 menu.separator().action("Rename", Box::new(Rename))

@@ -1,0 +1,15 @@
+[package]
+name = "local_history"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+anyhow.workspace = true
+db.workspace = true
+gpui.workspace = true
+language.workspace = true
+log.workspace = true
+sha2.workspace = true
+smol.workspace = true
+util.workspace = true
+zstd.workspace = true

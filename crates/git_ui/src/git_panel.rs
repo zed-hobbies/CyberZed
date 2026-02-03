@@ -2,6 +2,7 @@ use crate::askpass_modal::AskPassModal;
 use crate::commit_modal::CommitModal;
 use crate::commit_tooltip::CommitTooltip;
 use crate::commit_view::CommitView;
+use crate::local_history_diff_view::LocalHistoryDiffView;
 use crate::project_diff::{self, Diff, ProjectDiff};
 use crate::remote_output::{self, RemoteAction, SuccessMessage};
 use crate::{branch_picker, picker_prompt, render_remote_button};
@@ -35,16 +36,17 @@ use git::{
     StashApply, StashPop, TrashUntrackedFiles, UnstageAll,
 };
 use gpui::{
-    Action, AsyncApp, AsyncWindowContext, Bounds, ClickEvent, Corner, DismissEvent, Empty, Entity,
-    EventEmitter, FocusHandle, Focusable, KeyContext, MouseButton, MouseDownEvent, Point,
-    PromptLevel, ScrollStrategy, Subscription, Task, UniformListScrollHandle, WeakEntity, actions,
-    anchored, deferred, point, size, uniform_list,
+    Action, AsyncApp, AsyncWindowContext, Bounds, ClickEvent, ClipboardItem, Corner, DismissEvent,
+    Empty, Entity, EventEmitter, FocusHandle, Focusable, KeyContext, MouseButton, MouseDownEvent,
+    Point, PromptLevel, ScrollStrategy, Subscription, Task, UniformListScrollHandle, WeakEntity,
+    actions, anchored, deferred, point, size, uniform_list,
 };
 use itertools::Itertools;
 use language::{Buffer, File};
 use language_model::{
     ConfiguredModel, LanguageModelRegistry, LanguageModelRequest, LanguageModelRequestMessage, Role,
 };
+use local_history::{LocalHistoryEntry, LocalHistoryStore};
 use menu;
 use multi_buffer::ExcerptInfo;
 use notifications::status_toast::{StatusToast, ToastIcon};
@@ -67,9 +69,9 @@ use std::{sync::Arc, time::Duration, usize};
 use strum::{IntoEnumIterator, VariantNames};
 use time::OffsetDateTime;
 use ui::{
-    ButtonLike, Checkbox, CommonAnimationExt, ContextMenu, ElevationIndex, IndentGuideColors,
-    PopoverMenu, RenderedIndentGuide, ScrollAxes, Scrollbars, SplitButton, Tooltip, WithScrollbar,
-    prelude::*,
+    ButtonLike, Checkbox, CommonAnimationExt, ContextMenu, ElevationIndex, Icon, IconName,
+    IndentGuideColors, Label, ListItem, PopoverMenu, RenderedIndentGuide, ScrollAxes, Scrollbars,
+    SplitButton, Tooltip, WithScrollbar, prelude::*, right_click_menu,
 };
 use util::paths::PathStyle;
 use util::{ResultExt, TryFutureExt, maybe, rel_path::RelPath};
@@ -297,6 +299,31 @@ impl GitListEntry {
 enum GitPanelViewMode {
     Flat,
     Tree(TreeViewState),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GitPanelContentMode {
+    Changes,
+    Timeline,
+}
+
+#[derive(Clone)]
+enum TimelineItemKind {
+    Git(git::repository::FileHistoryEntry),
+    Local(LocalHistoryEntry),
+}
+
+#[derive(Clone)]
+struct TimelineItem {
+    kind: TimelineItemKind,
+    timestamp_ms: i64,
+}
+
+#[derive(Clone)]
+struct TimelineActiveFile {
+    project_path: ProjectPath,
+    abs_path: std::path::PathBuf,
+    worktree_root: std::path::PathBuf,
 }
 
 impl GitPanelViewMode {
@@ -615,6 +642,11 @@ pub struct GitPanel {
     local_committer_task: Option<Task<()>>,
     bulk_staging: Option<BulkStaging>,
     stash_entries: GitStash,
+    content_mode: GitPanelContentMode,
+    timeline_items: Vec<TimelineItem>,
+    timeline_selected: Option<usize>,
+    timeline_loading: bool,
+    timeline_active_file: Option<TimelineActiveFile>,
     _settings_subscription: Subscription,
 }
 
@@ -658,6 +690,426 @@ pub(crate) fn commit_message_editor(
 }
 
 impl GitPanel {
+    pub fn show_timeline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.content_mode = GitPanelContentMode::Timeline;
+        self.refresh_timeline(window, cx);
+        cx.notify();
+    }
+
+    fn toggle_timeline_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.content_mode = match self.content_mode {
+            GitPanelContentMode::Changes => GitPanelContentMode::Timeline,
+            GitPanelContentMode::Timeline => GitPanelContentMode::Changes,
+        };
+        if self.content_mode == GitPanelContentMode::Timeline {
+            self.refresh_timeline(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn refresh_timeline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.timeline_loading = true;
+        self.timeline_items.clear();
+        self.timeline_selected = None;
+        cx.notify();
+
+        let Some((project_path, abs_path, worktree_root)) = self.timeline_target(cx) else {
+            self.timeline_loading = false;
+            cx.notify();
+            return;
+        };
+        self.timeline_active_file = Some(TimelineActiveFile {
+            project_path: project_path.clone(),
+            abs_path: abs_path.clone(),
+            worktree_root: worktree_root.clone(),
+        });
+
+        let active_repo = self.active_repository.clone();
+        let repo_path = self
+            .active_repository
+            .as_ref()
+            .and_then(|repo| repo.read(cx).project_path_to_repo_path(&project_path, cx));
+        let git_store = self.project.read(cx).git_store().downgrade();
+
+        let root_name = worktree_root
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "worktree".to_string());
+        let history_key_path =
+            std::path::PathBuf::from(root_name).join(project_path.path.as_std_path());
+
+        let local_entries_task = cx
+            .try_global::<LocalHistoryStore>()
+            .map(|store| store.list_entries(history_key_path.clone(), &worktree_root, 0, 50, cx));
+
+        let git_history_task = match (git_store.upgrade(), repo_path.clone(), active_repo.clone()) {
+            (Some(git_store), Some(repo_path), Some(repo)) => {
+                Some(git_store.update(cx, |git_store, cx| {
+                    git_store.file_history_paginated(&repo, repo_path, 0, Some(50), cx)
+                }))
+            }
+            _ => None,
+        };
+
+        let weak = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                let mut items: Vec<TimelineItem> = Vec::new();
+
+                if let Some(git_task) = git_history_task {
+                    if let Ok(history) = git_task.await {
+                        for entry in history.entries {
+                            items.push(TimelineItem {
+                                timestamp_ms: entry.commit_timestamp.saturating_mul(1000),
+                                kind: TimelineItemKind::Git(entry),
+                            });
+                        }
+                    }
+                }
+
+                if let Some(entries_task) = local_entries_task {
+                    if let Ok(entries) = entries_task.await {
+                        for entry in entries {
+                            items.push(TimelineItem {
+                                timestamp_ms: entry.timestamp,
+                                kind: TimelineItemKind::Local(entry),
+                            });
+                        }
+                    }
+                }
+
+                items.sort_by(|a, b| b.timestamp_ms.cmp(&a.timestamp_ms));
+
+                weak.update(cx, |this, cx| {
+                    this.timeline_loading = false;
+                    this.timeline_items = items;
+                    cx.notify();
+                })?;
+
+                Ok::<(), anyhow::Error>(())
+            })
+            .detach_and_log_err(cx);
+    }
+
+    fn timeline_target(
+        &self,
+        cx: &App,
+    ) -> Option<(ProjectPath, std::path::PathBuf, std::path::PathBuf)> {
+        if let Some(ix) = self.selected_entry
+            && let Some(entry) = self.entries.get(ix)
+            && let Some(status) = entry.status_entry()
+            && let Some(repo) = self.active_repository.as_ref()
+            && let Some(project_path) = repo
+                .read(cx)
+                .repo_path_to_project_path(&status.repo_path, cx)
+            && let Some(abs_path) = self.project.read(cx).absolute_path(&project_path, cx)
+            && let Some(worktree_root) = self
+                .project
+                .read(cx)
+                .worktree_for_id(project_path.worktree_id, cx)
+                .map(|wt| wt.read(cx).abs_path().to_path_buf())
+        {
+            return Some((project_path, abs_path, worktree_root));
+        }
+
+        let workspace = self.workspace.upgrade()?;
+        let active_item = workspace.read(cx).active_item(cx)?;
+        let editor = active_item.downcast::<editor::Editor>()?;
+        let buffer = editor.read(cx).buffer().read(cx).as_singleton()?;
+        let file = buffer.read(cx).file()?;
+        let project_path = ProjectPath {
+            worktree_id: file.worktree_id(cx),
+            path: file.path().clone(),
+        };
+        let abs_path = self.project.read(cx).absolute_path(&project_path, cx)?;
+        let worktree_root = self
+            .project
+            .read(cx)
+            .worktree_for_id(project_path.worktree_id, cx)
+            .map(|wt| wt.read(cx).abs_path().to_path_buf())?;
+        Some((project_path, abs_path, worktree_root))
+    }
+
+    fn render_timeline(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let count = self.timeline_items.len();
+
+        let list = uniform_list(
+            "git-panel-timeline",
+            count,
+            cx.processor(move |this, range: Range<usize>, _window, cx| {
+                let mut items = Vec::with_capacity(range.end - range.start);
+                let git_panel = cx.entity();
+
+                for ix in range {
+                    let git_panel = git_panel.clone();
+                    let Some(item) = this.timeline_items.get(ix).cloned() else {
+                        continue;
+                    };
+                    let is_selected = this.timeline_selected == Some(ix);
+
+                    let (icon, title, meta) = match &item.kind {
+                        TimelineItemKind::Git(entry) => (
+                            IconName::GitBranchAlt,
+                            entry.subject.to_string(),
+                            format!("{} · {}", entry.author_name, &entry.sha),
+                        ),
+                        TimelineItemKind::Local(entry) => (
+                            IconName::RotateCcw,
+                            entry
+                                .label
+                                .clone()
+                                .unwrap_or_else(|| "Local Snapshot".to_string()),
+                            format!("id={}", entry.id),
+                        ),
+                    };
+
+                    let ts = item.timestamp_ms / 1000;
+                    let time_str = OffsetDateTime::from_unix_timestamp(ts)
+                        .ok()
+                        .map(|t| {
+                            time_format::format_local_timestamp(
+                                t,
+                                OffsetDateTime::now_utc(),
+                                time_format::TimestampFormat::Relative,
+                            )
+                        })
+                        .unwrap_or_default();
+
+                    let row = ListItem::new(ix)
+                        .toggle_state(is_selected)
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(Icon::new(icon).color(Color::Muted))
+                                .child(
+                                    v_flex()
+                                        .gap_0p5()
+                                        .child(Label::new(title).size(LabelSize::Small))
+                                        .child(
+                                            h_flex()
+                                                .gap_1()
+                                                .child(
+                                                    Label::new(meta)
+                                                        .size(LabelSize::XSmall)
+                                                        .color(Color::Muted),
+                                                )
+                                                .child(
+                                                    Label::new(time_str)
+                                                        .size(LabelSize::XSmall)
+                                                        .color(Color::Muted),
+                                                ),
+                                        ),
+                                ),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.timeline_selected = Some(ix);
+                            this.open_timeline_item(ix, window, cx);
+                            cx.notify();
+                        }));
+
+                    let kind_for_menu = item.kind.clone();
+                    let menu = right_click_menu(("git-panel-timeline-menu", ix))
+                        .trigger(move |_, _, _| row)
+                        .menu(move |window, cx| {
+                            let git_panel = git_panel.clone();
+                            let kind_for_menu = kind_for_menu.clone();
+                            ContextMenu::build(window, cx, move |menu, window, _cx| {
+                                match kind_for_menu.clone() {
+                                    TimelineItemKind::Git(entry) => {
+                                        let sha = entry.sha.to_string();
+                                        menu.entry("Open Commit", None, {
+                                            window.handler_for(
+                                                &git_panel,
+                                                move |this, window, cx| {
+                                                    this.timeline_selected = Some(ix);
+                                                    this.open_timeline_item(ix, window, cx);
+                                                    cx.notify();
+                                                },
+                                            )
+                                        })
+                                        .separator()
+                                        .entry(
+                                            "Copy Commit SHA",
+                                            None,
+                                            window.handler_for(
+                                                &git_panel,
+                                                move |_, _window, cx| {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(sha.clone()),
+                                                    );
+                                                },
+                                            ),
+                                        )
+                                    }
+                                    TimelineItemKind::Local(entry) => {
+                                        let content_hash = entry.content_hash.clone();
+                                        menu.entry("Open Diff", None, {
+                                            window.handler_for(
+                                                &git_panel,
+                                                move |this, window, cx| {
+                                                    this.timeline_selected = Some(ix);
+                                                    this.open_timeline_item(ix, window, cx);
+                                                    cx.notify();
+                                                },
+                                            )
+                                        })
+                                        .separator()
+                                        .entry(
+                                            "Copy Snapshot Content",
+                                            None,
+                                            window.handler_for(&git_panel, {
+                                                let content_hash = content_hash.clone();
+                                                move |this, window, cx| {
+                                                    let active = this.timeline_active_file.clone();
+                                                    let Some(active) = active else {
+                                                        return;
+                                                    };
+                                                    let Some(store) =
+                                                        cx.try_global::<LocalHistoryStore>()
+                                                    else {
+                                                        return;
+                                                    };
+                                                    let task = store.load_snapshot_text(
+                                                        content_hash.clone(),
+                                                        &active.worktree_root,
+                                                        cx,
+                                                    );
+                                                    window
+                                                        .spawn(cx, async move |cx| {
+                                                            let Some(text) =
+                                                                task.await.log_err().flatten()
+                                                            else {
+                                                                return;
+                                                            };
+                                                            cx.update(|_window, cx| {
+                                                                cx.write_to_clipboard(
+                                                                    ClipboardItem::new_string(text),
+                                                                );
+                                                            })
+                                                            .ok();
+                                                        })
+                                                        .detach();
+                                                }
+                                            }),
+                                        )
+                                    }
+                                }
+                            })
+                        })
+                        .into_any_element();
+
+                    items.push(menu);
+                }
+
+                items
+            }),
+        )
+        .size_full()
+        .track_scroll(&self.scroll_handle);
+
+        v_flex()
+            .size_full()
+            .child(list)
+            .when(self.timeline_loading, |this| {
+                this.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .child(Label::new("Loading…").color(Color::Muted)),
+                )
+            })
+            .when(self.timeline_active_file.is_none(), |this| {
+                this.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .child(Label::new("No file selected").color(Color::Muted)),
+                )
+            })
+    }
+
+    fn open_timeline_item(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.timeline_items.get(ix).cloned() else {
+            return;
+        };
+        let Some(active) = self.timeline_active_file.clone() else {
+            return;
+        };
+        let workspace = self.workspace.clone();
+        let project = self.project.clone();
+
+        match item.kind {
+            TimelineItemKind::Git(entry) => {
+                let Some(repo) = self.active_repository.as_ref() else {
+                    return;
+                };
+                let sha = entry.sha.to_string();
+                let repo = repo.downgrade();
+                let project_path = active.project_path.clone();
+                let file_filter = self
+                    .active_repository
+                    .as_ref()
+                    .and_then(|repo| repo.read(cx).project_path_to_repo_path(&project_path, cx));
+
+                CommitView::open(sha, repo, workspace.clone(), None, file_filter, window, cx);
+            }
+            TimelineItemKind::Local(entry) => {
+                let Some(store) = cx.try_global::<LocalHistoryStore>() else {
+                    return;
+                };
+                let project_path = active.project_path.clone();
+                let abs_path = active.abs_path.clone();
+                let worktree_root = active.worktree_root.clone();
+
+                let snapshot_task =
+                    store.load_snapshot_text(entry.content_hash.clone(), &worktree_root, cx);
+                let open_task = workspace
+                    .update(cx, |workspace, cx| {
+                        workspace.open_path(project_path.clone(), None, false, window, cx)
+                    })
+                    .ok();
+
+                window
+                    .spawn(cx, async move |cx| {
+                        let Some(snapshot_text) = snapshot_task.await.log_err().flatten() else {
+                            return;
+                        };
+                        let Some(open_task) = open_task else { return };
+                        let Some(item) = open_task.await.log_err() else {
+                            return;
+                        };
+                        let Some(editor) = item.downcast::<editor::Editor>() else {
+                            return;
+                        };
+                        let Some(source_buffer) = editor.read_with(cx, |e: &editor::Editor, cx| {
+                            e.buffer().read(cx).as_singleton()
+                        }) else {
+                            return;
+                        };
+
+                        workspace
+                            .update_in(cx, |_ws, window, cx| {
+                                LocalHistoryDiffView::open(
+                                    abs_path.clone(),
+                                    source_buffer,
+                                    snapshot_text,
+                                    workspace.clone(),
+                                    window,
+                                    cx,
+                                );
+                                drop(project);
+                            })
+                            .log_err();
+                    })
+                    .detach();
+            }
+        }
+    }
     fn new(
         workspace: &mut Workspace,
         window: &mut Window,
@@ -781,6 +1233,11 @@ impl GitPanel {
                 entry_count: 0,
                 bulk_staging: None,
                 stash_entries: Default::default(),
+                content_mode: GitPanelContentMode::Changes,
+                timeline_items: Vec::new(),
+                timeline_selected: None,
+                timeline_loading: false,
+                timeline_active_file: None,
                 _settings_subscription,
             };
 
@@ -4124,18 +4581,31 @@ impl GitPanel {
                 .px_2()
                 .justify_between()
                 .child(
-                    panel_button(change_string)
-                        .color(Color::Muted)
-                        .tooltip(Tooltip::for_action_title_in(
-                            "Open Diff",
-                            &Diff,
-                            &self.focus_handle,
-                        ))
-                        .on_click(|_, _, cx| {
-                            cx.defer(|cx| {
-                                cx.dispatch_action(&Diff);
-                            })
-                        }),
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(
+                            panel_button(change_string)
+                                .color(Color::Muted)
+                                .tooltip(Tooltip::for_action_title_in(
+                                    "Open Diff",
+                                    &Diff,
+                                    &self.focus_handle,
+                                ))
+                                .on_click(|_, _, cx| {
+                                    cx.defer(|cx| {
+                                        cx.dispatch_action(&Diff);
+                                    })
+                                }),
+                        )
+                        .child(
+                            panel_icon_button("toggle-timeline", IconName::RotateCcw)
+                                .icon_size(IconSize::Small)
+                                .tooltip(Tooltip::text("Toggle Timeline"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.toggle_timeline_mode(window, cx);
+                                })),
+                        ),
                 )
                 .child(
                     h_flex()
@@ -5473,21 +5943,28 @@ impl Render for GitPanel {
                 v_flex()
                     .size_full()
                     .children(self.render_panel_header(window, cx))
-                    .map(|this| {
-                        if let Some(repo) = self.active_repository.clone()
-                            && has_entries
-                        {
-                            this.child(self.render_entries(has_write_access, repo, window, cx))
-                        } else {
-                            this.child(self.render_empty_state(cx).into_any_element())
+                    .map(|this| match self.content_mode {
+                        GitPanelContentMode::Changes => {
+                            if let Some(repo) = self.active_repository.clone()
+                                && has_entries
+                            {
+                                this.child(self.render_entries(has_write_access, repo, window, cx))
+                            } else {
+                                this.child(self.render_empty_state(cx).into_any_element())
+                            }
+                        }
+                        GitPanelContentMode::Timeline => {
+                            this.child(self.render_timeline(window, cx).into_any_element())
                         }
                     })
-                    .children(self.render_footer(window, cx))
-                    .when(self.amend_pending, |this| {
-                        this.child(self.render_pending_amend(cx))
-                    })
-                    .when(!self.amend_pending, |this| {
-                        this.children(self.render_previous_commit(cx))
+                    .when(self.content_mode == GitPanelContentMode::Changes, |this| {
+                        this.children(self.render_footer(window, cx))
+                            .when(self.amend_pending, |this| {
+                                this.child(self.render_pending_amend(cx))
+                            })
+                            .when(!self.amend_pending, |this| {
+                                this.children(self.render_previous_commit(cx))
+                            })
                     })
                     .into_any_element(),
             )

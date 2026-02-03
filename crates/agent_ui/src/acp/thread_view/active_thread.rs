@@ -47,6 +47,15 @@ pub struct ActiveThreadState {
     /// The index corresponds to the position in the allow_options list.
     /// Default is the last option (index pointing to "Only this time").
     pub selected_permission_granularity: HashMap<agent_client_protocol::ToolCallId, usize>,
+    pub selected_clarification_answers:
+        HashMap<agent_client_protocol::ToolCallId, HashMap<String, Vec<String>>>,
+    pub subagent_plan_assignments:
+        HashMap<agent_client_protocol::ToolCallId, HashMap<String, SubagentPlanAssignment>>,
+    pub confirmed_subagent_plan_assignments: HashSet<agent_client_protocol::ToolCallId>,
+    pub subagent_tier_models: HashMap<agent_client_protocol::ToolCallId, SubagentTierModels>,
+    pub subagent_model_list: Option<acp_thread::AgentModelList>,
+    pub subagent_model_list_loading: bool,
+    pub subagent_model_menu_handle: PopoverMenuHandle<ContextMenu>,
     pub resume_thread_metadata: Option<AgentSessionInfo>,
     pub _cancel_task: Option<Task<()>>,
     pub skip_queue_processing_count: usize,
@@ -64,6 +73,20 @@ pub struct TurnFields {
     pub turn_generation: usize,
     pub turn_started_at: Option<Instant>,
     pub turn_tokens: Option<u64>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum SubagentPlanAssignment {
+    #[default]
+    Main,
+    SubagentFast,
+    SubagentDeep,
+}
+
+#[derive(Clone, Default)]
+pub struct SubagentTierModels {
+    pub fast_model_id: Option<String>,
+    pub deep_model_id: Option<String>,
 }
 
 impl ActiveThreadState {
@@ -129,6 +152,13 @@ impl ActiveThreadState {
             is_loading_contents: false,
             new_server_version_available: None,
             selected_permission_granularity: HashMap::default(),
+            selected_clarification_answers: HashMap::default(),
+            subagent_plan_assignments: HashMap::default(),
+            confirmed_subagent_plan_assignments: HashSet::default(),
+            subagent_tier_models: HashMap::default(),
+            subagent_model_list: None,
+            subagent_model_list_loading: false,
+            subagent_model_menu_handle: PopoverMenuHandle::default(),
             _cancel_task: None,
             skip_queue_processing_count: 0,
             user_interrupted_generation: false,
@@ -1012,6 +1042,16 @@ impl ActiveThreadState {
             .update(cx, |thread, cx| {
                 thread.restore_checkpoint(message_id.clone(), cx)
             })
+            .detach_and_log_err(cx);
+    }
+
+    pub fn rewind_to_message(
+        &mut self,
+        message_id: &UserMessageId,
+        cx: &mut Context<AcpThreadView>,
+    ) {
+        self.thread
+            .update(cx, |thread, cx| thread.rewind(message_id.clone(), cx))
             .detach_and_log_err(cx);
     }
 

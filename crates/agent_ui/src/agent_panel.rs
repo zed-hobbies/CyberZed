@@ -17,10 +17,10 @@ use zed_actions::agent::{OpenClaudeCodeOnboardingModal, ReauthenticateAgent};
 use crate::ManageProfiles;
 use crate::ui::{AcpOnboardingModal, ClaudeCodeOnboardingModal};
 use crate::{
-    AddContextServer, AgentDiffPane, CopyThreadToClipboard, Follow, InlineAssistant,
+    AddContextServer, AgentDiffPane, CopyThreadToClipboard, Follow, InlineAssistant, KeepAll,
     LoadThreadFromClipboard, NewTextThread, NewThread, OpenActiveThreadAsMarkdown, OpenAgentDiff,
-    OpenHistory, ResetTrialEndUpsell, ResetTrialUpsell, ToggleNavigationMenu, ToggleNewThreadMenu,
-    ToggleOptionsMenu,
+    OpenHistory, RejectAll, ResetTrialEndUpsell, ResetTrialUpsell, ToggleNavigationMenu,
+    ToggleNewThreadMenu, ToggleOptionsMenu,
     acp::AcpThreadView,
     agent_configuration::{AgentConfiguration, AssistantConfigurationEvent},
     slash_command::SlashCommandCompletionProvider,
@@ -49,8 +49,9 @@ use extension_host::ExtensionStore;
 use fs::Fs;
 use gpui::{
     Action, Animation, AnimationExt, AnyElement, App, AsyncWindowContext, ClipboardItem, Corner,
-    DismissEvent, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, KeyContext, Pixels,
-    Subscription, Task, UpdateGlobal, WeakEntity, prelude::*, pulsating_between,
+    DismissEvent, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, KeyContext,
+    MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Subscription, Task, UpdateGlobal,
+    WeakEntity, prelude::*, pulsating_between,
 };
 use language::LanguageRegistry;
 use language_model::{ConfigurationError, LanguageModelRegistry};
@@ -61,8 +62,8 @@ use search::{BufferSearchBar, buffer_search};
 use settings::{Settings, update_settings_file};
 use theme::ThemeSettings;
 use ui::{
-    Callout, ContextMenu, ContextMenuEntry, KeyBinding, PopoverMenu, PopoverMenuHandle, Tab,
-    Tooltip, prelude::*, utils::WithRemSize,
+    Callout, ContextMenu, ContextMenuEntry, KeyBinding, PopoverMenu, PopoverMenuHandle,
+    SpinnerLabel, Tab, Tooltip, prelude::*, right_click_menu, utils::WithRemSize,
 };
 use util::ResultExt as _;
 use workspace::{
@@ -80,11 +81,19 @@ use zed_actions::{
 const AGENT_PANEL_KEY: &str = "agent_panel";
 const RECENTLY_UPDATED_MENU_LIMIT: usize = 6;
 const DEFAULT_THREAD_TITLE: &str = "New Thread";
+const SESSIONS_RESIZE_HANDLE_SIZE: Pixels = px(6.);
+const SESSIONS_DEFAULT_WIDTH: Pixels = px(260.);
+const SESSIONS_MIN_WIDTH: Pixels = px(180.);
+const SESSIONS_MAX_WIDTH: Pixels = px(560.);
 
 #[derive(Serialize, Deserialize, Debug)]
 struct SerializedAgentPanel {
     width: Option<Pixels>,
     selected_agent: Option<AgentType>,
+    sessions_sidebar_width: Option<Pixels>,
+    pinned_sessions: Vec<String>,
+    completed_sessions: Vec<String>,
+    last_seen_sessions: Vec<(String, i64)>,
 }
 
 pub fn init(cx: &mut App) {
@@ -431,6 +440,7 @@ pub struct AgentPanel {
     new_thread_menu_handle: PopoverMenuHandle<ContextMenu>,
     agent_panel_menu_handle: PopoverMenuHandle<ContextMenu>,
     agent_navigation_menu_handle: PopoverMenuHandle<ContextMenu>,
+    agent_sessions_menu_handle: PopoverMenuHandle<ContextMenu>,
     agent_navigation_menu: Option<Entity<ContextMenu>>,
     _extension_subscription: Option<Subscription>,
     width: Option<Pixels>,
@@ -438,14 +448,394 @@ pub struct AgentPanel {
     zoomed: bool,
     pending_serialization: Option<Task<Result<()>>>,
     onboarding: Entity<AgentPanelOnboarding>,
+    sessions: Vec<Entity<AcpThreadView>>,
+    sessions_sidebar_width: Pixels,
+    bounds: gpui::Bounds<Pixels>,
+    previous_sessions_drag_x: Option<Pixels>,
+    sessions_query_editor: Entity<Editor>,
+    sessions_query: SharedString,
+    pinned_sessions: Vec<acp::SessionId>,
+    completed_sessions: Vec<acp::SessionId>,
+    last_seen_sessions: Vec<(acp::SessionId, i64)>,
+    renaming_session: Option<acp::SessionId>,
+    rename_editor: Entity<Editor>,
+    session_title_overrides: Vec<(acp::SessionId, SharedString)>,
     selected_agent: AgentType,
     show_trust_workspace_message: bool,
 }
 
 impl AgentPanel {
+    const MAX_IDLE_LIVE_SESSIONS: usize = 3;
+
+    fn session_id_for_view(view: &Entity<AcpThreadView>, cx: &App) -> Option<acp::SessionId> {
+        view.read(cx)
+            .as_active_thread()
+            .map(|active| active.thread.read(cx).session_id().clone())
+    }
+
+    fn is_view_pinned(&self, view: &Entity<AcpThreadView>, cx: &App) -> bool {
+        let Some(id) = Self::session_id_for_view(view, cx) else {
+            return false;
+        };
+        self.is_pinned_session(&id)
+    }
+
+    fn is_view_running_or_dirty(&self, view: &Entity<AcpThreadView>, cx: &App) -> bool {
+        let Some(active) = view.read(cx).as_active_thread() else {
+            return false;
+        };
+        let thread = active.thread.read(cx);
+        thread.status() != acp_thread::ThreadStatus::Idle
+            || !active.local_queued_messages.is_empty()
+            || active.editing_message.is_some()
+    }
+
+    fn prune_idle_sessions(&mut self, cx: &mut Context<Self>) {
+        let active_session_id = self
+            .active_thread_view()
+            .and_then(|view| Self::session_id_for_view(view, cx));
+
+        let mut keep: collections::HashSet<acp::SessionId> = collections::HashSet::default();
+        keep.extend(self.pinned_sessions.iter().cloned());
+        if let Some(active) = active_session_id.clone() {
+            keep.insert(active);
+        }
+
+        // Always keep running/dirty sessions (generating, queued edits/messages, etc).
+        for view in &self.sessions {
+            if self.is_view_running_or_dirty(view, cx) {
+                if let Some(id) = Self::session_id_for_view(view, cx) {
+                    keep.insert(id);
+                }
+            }
+        }
+
+        // Keep a small number of most-recently-seen idle sessions to avoid thrash.
+        let mut idle: Vec<(acp::SessionId, i64)> = self
+            .last_seen_sessions
+            .iter()
+            .filter(|(id, _)| !keep.contains(id))
+            .cloned()
+            .collect();
+        idle.sort_by_key(|(_, ts)| -ts);
+        for (id, _) in idle.into_iter().take(Self::MAX_IDLE_LIVE_SESSIONS) {
+            keep.insert(id);
+        }
+
+        self.sessions.retain(|view| {
+            let Some(id) = Self::session_id_for_view(view, cx) else {
+                return false;
+            };
+            keep.contains(&id)
+        });
+        cx.notify();
+    }
+    fn override_title(&self, session_id: &acp::SessionId) -> Option<SharedString> {
+        self.session_title_overrides
+            .iter()
+            .find(|(id, _)| id == session_id)
+            .map(|(_, title)| title.clone())
+    }
+
+    fn set_override_title(&mut self, session_id: acp::SessionId, title: SharedString) {
+        if let Some(ix) = self
+            .session_title_overrides
+            .iter()
+            .position(|(id, _)| id == &session_id)
+        {
+            self.session_title_overrides[ix].1 = title;
+        } else {
+            self.session_title_overrides.push((session_id, title));
+        }
+    }
+
+    fn format_relative_time(
+        updated_at: Option<chrono::DateTime<chrono::Utc>>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> String {
+        let updated_at = updated_at.unwrap_or(now);
+        let delta = now.signed_duration_since(updated_at);
+        if delta.num_seconds() <= 0 {
+            return "now".to_string();
+        }
+        if delta.num_seconds() < 60 {
+            return "now".to_string();
+        }
+        if delta.num_minutes() < 60 {
+            return format!("{}m", delta.num_minutes());
+        }
+        if delta.num_hours() < 24 {
+            return format!("{}h", delta.num_hours());
+        }
+        format!("{}d", delta.num_days())
+    }
+
+    fn last_seen_ts(&self, session_id: &acp::SessionId) -> Option<i64> {
+        self.last_seen_sessions
+            .iter()
+            .find(|(id, _)| id == session_id)
+            .map(|(_, ts)| *ts)
+    }
+
+    fn mark_seen(&mut self, session_id: acp::SessionId, cx: &mut Context<Self>) {
+        let ts = chrono::Utc::now().timestamp();
+        if let Some(ix) = self
+            .last_seen_sessions
+            .iter()
+            .position(|(id, _)| id == &session_id)
+        {
+            self.last_seen_sessions[ix].1 = ts;
+        } else {
+            self.last_seen_sessions.push((session_id, ts));
+        }
+        self.serialize(cx);
+    }
+
+    fn is_pinned_session(&self, session_id: &acp::SessionId) -> bool {
+        self.pinned_sessions.iter().any(|id| id == session_id)
+    }
+
+    fn is_completed_session(&self, session_id: &acp::SessionId) -> bool {
+        self.completed_sessions.iter().any(|id| id == session_id)
+    }
+
+    fn toggle_pinned_session(&mut self, session_id: acp::SessionId, cx: &mut Context<Self>) {
+        if let Some(ix) = self.pinned_sessions.iter().position(|id| id == &session_id) {
+            self.pinned_sessions.remove(ix);
+        } else {
+            self.pinned_sessions.push(session_id);
+        }
+        cx.notify();
+        self.serialize(cx);
+    }
+
+    fn toggle_completed_session(&mut self, session_id: acp::SessionId, cx: &mut Context<Self>) {
+        if let Some(ix) = self
+            .completed_sessions
+            .iter()
+            .position(|id| id == &session_id)
+        {
+            self.completed_sessions.remove(ix);
+        } else {
+            self.completed_sessions.push(session_id);
+        }
+        cx.notify();
+        self.serialize(cx);
+    }
+
+    fn activate_session(
+        &mut self,
+        session_id: acp::SessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.mark_seen(session_id.clone(), cx);
+        if let Some(view) = self.sessions.iter().find(|view| {
+            view.read(cx)
+                .as_active_thread()
+                .is_some_and(|active| active.thread.read(cx).session_id() == &session_id)
+        }) {
+            self.set_active_view(
+                ActiveView::ExternalAgentThread {
+                    thread_view: view.clone(),
+                },
+                true,
+                window,
+                cx,
+            );
+            return;
+        }
+        self.load_agent_thread(
+            AgentSessionInfo {
+                session_id,
+                cwd: None,
+                title: None,
+                updated_at: None,
+                meta: None,
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn start_rename_session(
+        &mut self,
+        session_id: acp::SessionId,
+        title: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.renaming_session = Some(session_id);
+        self.rename_editor
+            .update(cx, |editor, cx| editor.set_text(title, window, cx));
+        let editor = self.rename_editor.clone();
+        window.defer(cx, move |window, cx| {
+            editor.focus_handle(cx).focus(window, cx);
+            editor.update(cx, |editor, cx| {
+                editor.select_all(&editor::actions::SelectAll, window, cx)
+            });
+        });
+        cx.notify();
+    }
+
+    fn commit_rename_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session_id) = self.renaming_session.take() else {
+            return;
+        };
+        let new_title = self.rename_editor.read(cx).text(cx);
+        let new_title = new_title.trim().to_string();
+        if new_title.is_empty() {
+            cx.notify();
+            return;
+        }
+        self.rename_session_title(session_id, new_title.into(), window, cx);
+        cx.notify();
+    }
+
+    fn rename_session_title(
+        &mut self,
+        session_id: acp::SessionId,
+        new_title: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_override_title(session_id.clone(), new_title.clone());
+
+        if let Some(view) = self.sessions.iter().find(|v| {
+            v.read(cx)
+                .as_active_thread()
+                .is_some_and(|t| t.thread.read(cx).session_id() == &session_id)
+        }) && let Some(native_thread) = view.read(cx).as_native_thread(cx)
+        {
+            native_thread.update(cx, |thread, cx| thread.set_title(new_title.clone(), cx));
+        }
+
+        let thread_store = self.thread_store.clone();
+        let load_task =
+            thread_store.update(cx, |store, cx| store.load_thread(session_id.clone(), cx));
+        cx.spawn_in(window, async move |_this, cx| {
+            if let Some(mut db_thread) = load_task.await.ok().flatten() {
+                db_thread.title = new_title.clone();
+                let save_task = thread_store
+                    .update(cx, |store, cx| store.save_thread(session_id, db_thread, cx));
+                save_task.await.log_err();
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn duplicate_session(
+        &mut self,
+        session_id: acp::SessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let thread_store = self.thread_store.clone();
+        let load_task = thread_store.update(cx, |store, cx| store.load_thread(session_id, cx));
+        cx.spawn_in(window, async move |this, cx| {
+            let db_thread = load_task
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("thread not found"))?;
+            let new_session_id = acp::SessionId::new(uuid::Uuid::new_v4().to_string());
+            let title = db_thread.title.clone();
+            let save_task = thread_store.update(&mut cx.clone(), |store, cx| {
+                store.save_thread(new_session_id.clone(), db_thread, cx)
+            });
+            save_task.await?;
+            this.update_in(cx, |this, window, cx| {
+                this.open_thread(
+                    AgentSessionInfo {
+                        session_id: new_session_id,
+                        cwd: None,
+                        title: Some(title),
+                        updated_at: Some(chrono::Utc::now()),
+                        meta: None,
+                    },
+                    window,
+                    cx,
+                );
+            })?;
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn delete_session(
+        &mut self,
+        session_id: acp::SessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ix) = self.pinned_sessions.iter().position(|id| id == &session_id) {
+            self.pinned_sessions.remove(ix);
+        }
+        if let Some(ix) = self
+            .completed_sessions
+            .iter()
+            .position(|id| id == &session_id)
+        {
+            self.completed_sessions.remove(ix);
+        }
+        self.sessions.retain(|view| {
+            !view
+                .read(cx)
+                .as_active_thread()
+                .is_some_and(|active| active.thread.read(cx).session_id() == &session_id)
+        });
+        let delete_task = self
+            .acp_history
+            .update(cx, |history, cx| history.delete_session(&session_id, cx));
+        cx.spawn_in(window, async move |_, _cx| {
+            delete_task.await.log_err();
+        })
+        .detach();
+        cx.notify();
+        self.serialize(cx);
+    }
+    fn reset_sessions_sidebar_width(&mut self, cx: &mut Context<Self>) {
+        self.sessions_sidebar_width = SESSIONS_DEFAULT_WIDTH;
+        cx.notify();
+    }
+
+    fn resize_sessions_sidebar_by_drag(
+        &mut self,
+        drag_x: Pixels,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.previous_sessions_drag_x == Some(drag_x) {
+            return;
+        }
+        self.previous_sessions_drag_x = Some(drag_x);
+        let max = (self.bounds.size.width - px(24.)).max(SESSIONS_MIN_WIDTH);
+        let width = (self.bounds.right() - drag_x)
+            .clamp(SESSIONS_MIN_WIDTH, SESSIONS_MAX_WIDTH.min(max))
+            .round();
+        self.sessions_sidebar_width = width;
+        self.serialize(cx);
+        cx.notify();
+    }
+
     fn serialize(&mut self, cx: &mut Context<Self>) {
         let width = self.width;
         let selected_agent = self.selected_agent.clone();
+        let sessions_sidebar_width = Some(self.sessions_sidebar_width);
+        let pinned_sessions = self
+            .pinned_sessions
+            .iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>();
+        let completed_sessions = self
+            .completed_sessions
+            .iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>();
+        let last_seen_sessions = self
+            .last_seen_sessions
+            .iter()
+            .map(|(id, ts)| (id.to_string(), *ts))
+            .collect::<Vec<_>>();
         self.pending_serialization = Some(cx.background_spawn(async move {
             KEY_VALUE_STORE
                 .write_kvp(
@@ -453,6 +843,10 @@ impl AgentPanel {
                     serde_json::to_string(&SerializedAgentPanel {
                         width,
                         selected_agent: Some(selected_agent),
+                        sessions_sidebar_width,
+                        pinned_sessions,
+                        completed_sessions,
+                        last_seen_sessions,
                     })?,
                 )
                 .await?;
@@ -505,6 +899,24 @@ impl AgentPanel {
                         if let Some(selected_agent) = serialized_panel.selected_agent {
                             panel.selected_agent = selected_agent;
                         }
+                        panel.sessions_sidebar_width = serialized_panel
+                            .sessions_sidebar_width
+                            .unwrap_or(SESSIONS_DEFAULT_WIDTH);
+                        panel.pinned_sessions = serialized_panel
+                            .pinned_sessions
+                            .into_iter()
+                            .map(acp::SessionId::new)
+                            .collect();
+                        panel.completed_sessions = serialized_panel
+                            .completed_sessions
+                            .into_iter()
+                            .map(acp::SessionId::new)
+                            .collect();
+                        panel.last_seen_sessions = serialized_panel
+                            .last_seen_sessions
+                            .into_iter()
+                            .map(|(id, ts)| (acp::SessionId::new(id), ts))
+                            .collect();
                         cx.notify();
                     });
                 }
@@ -631,6 +1043,34 @@ impl AgentPanel {
             None
         };
 
+        let sessions_query_editor = cx.new(|cx| {
+            let mut input = Editor::single_line(window, cx);
+            input.set_placeholder_text("Search Agents...", window, cx);
+            input
+        });
+        cx.subscribe(&sessions_query_editor, |this, editor, event, cx| {
+            if let EditorEvent::BufferEdited = event {
+                let query = editor.read(cx).text(cx);
+                if this.sessions_query.as_ref() != query {
+                    this.sessions_query = query.into();
+                    cx.notify();
+                }
+            }
+        })
+        .detach();
+
+        let rename_editor = cx.new(|cx| Editor::single_line(window, cx));
+        cx.subscribe_in(
+            &rename_editor,
+            window,
+            |this, _editor, event, window, cx| {
+                if let EditorEvent::Blurred = event {
+                    this.commit_rename_session(window, cx);
+                }
+            },
+        )
+        .detach();
+
         let mut panel = Self {
             active_view,
             workspace,
@@ -648,6 +1088,7 @@ impl AgentPanel {
             new_thread_menu_handle: PopoverMenuHandle::default(),
             agent_panel_menu_handle: PopoverMenuHandle::default(),
             agent_navigation_menu_handle: PopoverMenuHandle::default(),
+            agent_sessions_menu_handle: PopoverMenuHandle::default(),
             agent_navigation_menu: None,
             _extension_subscription: extension_subscription,
             width: None,
@@ -655,6 +1096,24 @@ impl AgentPanel {
             zoomed: false,
             pending_serialization: None,
             onboarding,
+            sessions: Vec::new(),
+            sessions_sidebar_width: SESSIONS_DEFAULT_WIDTH,
+            bounds: gpui::Bounds::<Pixels> {
+                origin: gpui::point(px(0.), px(0.)),
+                size: gpui::Size {
+                    width: px(0.),
+                    height: px(0.),
+                },
+            },
+            previous_sessions_drag_x: None,
+            sessions_query_editor,
+            sessions_query: SharedString::default(),
+            pinned_sessions: Vec::new(),
+            completed_sessions: Vec::new(),
+            last_seen_sessions: Vec::new(),
+            renaming_session: None,
+            rename_editor,
+            session_title_overrides: Vec::new(),
             acp_history,
             text_thread_history,
             thread_store,
@@ -1451,6 +1910,21 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let ActiveView::ExternalAgentThread { thread_view } = &self.active_view {
+            if thread_view.read(cx).as_active_thread().is_some()
+                && !self.sessions.contains(thread_view)
+            {
+                self.sessions.push(thread_view.clone());
+            }
+        }
+        if let ActiveView::ExternalAgentThread { thread_view } = &new_view {
+            if thread_view.read(cx).as_active_thread().is_some()
+                && !self.sessions.contains(thread_view)
+            {
+                self.sessions.push(thread_view.clone());
+            }
+        }
+
         let current_is_uninitialized = matches!(self.active_view, ActiveView::Uninitialized);
         let current_is_history = matches!(self.active_view, ActiveView::History { .. });
         let new_is_history = matches!(new_view, ActiveView::History { .. });
@@ -1475,6 +1949,9 @@ impl AgentPanel {
         if focus {
             self.focus_handle(cx).focus(window, cx);
         }
+
+        // Avoid retaining many inactive sessions in memory. History list remains available via ThreadStore.
+        self.prune_idle_sessions(cx);
     }
 
     fn populate_recently_updated_menu_section(
@@ -1837,6 +2314,15 @@ impl Panel for AgentPanel {
     fn set_zoomed(&mut self, zoomed: bool, _window: &mut Window, cx: &mut Context<Self>) {
         self.zoomed = zoomed;
         cx.notify();
+    }
+}
+
+#[derive(Clone)]
+struct DraggedSessionsSidebar;
+
+impl Render for DraggedSessionsSidebar {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        gpui::Empty
     }
 }
 
@@ -2942,6 +3428,943 @@ impl AgentPanel {
         }
         key_context
     }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use acp_thread::{AgentSessionInfo, ThreadStatus};
+
+        let workspace = self.workspace.clone();
+        let focus_handle = self.focus_handle(cx);
+        let tooltip_focus_handle = focus_handle.clone();
+        let menu_focus_handle = focus_handle.clone();
+        let new_agent_menu = PopoverMenu::new("agent-sessions-menu")
+            .trigger_with_tooltip(
+                Button::new("agent-sessions-menu-btn", "New Agent")
+                    .style(ButtonStyle::Outlined)
+                    .label_size(LabelSize::Small)
+                    .full_width(),
+                move |_window, cx| {
+                    Tooltip::for_action_in(
+                        "New Agent…",
+                        &ToggleNewThreadMenu,
+                        &tooltip_focus_handle,
+                        cx,
+                    )
+                },
+            )
+            .anchor(Corner::TopRight)
+            .with_handle(self.agent_sessions_menu_handle.clone())
+            .menu(move |window, cx| {
+                let focus_handle = menu_focus_handle.clone();
+                let workspace = workspace.clone();
+                Some(ContextMenu::build(window, cx, move |menu, _window, _cx| {
+                    menu.context(focus_handle.clone())
+                        .item(
+                            ContextMenuEntry::new("Zed Agent")
+                                .icon(IconName::ZedAgent)
+                                .icon_color(Color::Muted)
+                                .handler({
+                                    let workspace = workspace.clone();
+                                    move |window, cx| {
+                                        if let Some(workspace) = workspace.upgrade() {
+                                            workspace.update(cx, |workspace, cx| {
+                                                if let Some(panel) =
+                                                    workspace.panel::<AgentPanel>(cx)
+                                                {
+                                                    panel.update(cx, |panel, cx| {
+                                                        panel.new_agent_thread(
+                                                            AgentType::NativeAgent,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
+                                            });
+                                        }
+                                    }
+                                }),
+                        )
+                        .separator()
+                        .item(
+                            ContextMenuEntry::new("Search")
+                                .icon(IconName::ToolSearch)
+                                .icon_color(Color::Muted)
+                                .action(OpenHistory.boxed_clone()),
+                        )
+                }))
+            });
+
+        let now = chrono::Utc::now();
+        let cutoff = now - chrono::TimeDelta::days(3);
+
+        let history = self.acp_history.read(cx).sessions().to_vec();
+        let mut active_history = Vec::new();
+        let mut completed_history = Vec::new();
+        for entry in history {
+            if self.is_completed_session(&entry.session_id) {
+                completed_history.push(entry);
+                continue;
+            }
+            let is_active = entry
+                .updated_at
+                .as_ref()
+                .is_some_and(|updated| *updated >= cutoff)
+                || entry.updated_at.is_none();
+            if is_active {
+                active_history.push(entry);
+            } else {
+                completed_history.push(entry);
+            }
+        }
+
+        // Sort newest first (missing timestamps treated as newest).
+        let sort_key = |e: &AgentSessionInfo| e.updated_at.unwrap_or(now);
+        active_history.sort_by(|a, b| sort_key(b).cmp(&sort_key(a)));
+        completed_history.sort_by(|a, b| sort_key(b).cmp(&sort_key(a)));
+
+        let query = self.sessions_query.as_ref().trim().to_lowercase();
+        if !query.is_empty() {
+            let matches = |entry: &AgentSessionInfo| {
+                entry
+                    .title
+                    .as_ref()
+                    .map(|t| t.as_ref())
+                    .unwrap_or(DEFAULT_THREAD_TITLE)
+                    .to_lowercase()
+                    .contains(&query)
+            };
+            active_history.retain(matches);
+            completed_history.retain(matches);
+        }
+
+        let create_resize_handle = || {
+            div()
+                .id("sessions-resize-handle")
+                .absolute()
+                .top(px(0.))
+                .left(-SESSIONS_RESIZE_HANDLE_SIZE / 2.)
+                .h_full()
+                .w(SESSIONS_RESIZE_HANDLE_SIZE)
+                .cursor_col_resize()
+                .on_drag(DraggedSessionsSidebar, |_, _offset, _window, cx| {
+                    cx.stop_propagation();
+                    cx.new(|_cx| gpui::Empty)
+                })
+                .on_drag_move(cx.listener(
+                    |panel, e: &gpui::DragMoveEvent<DraggedSessionsSidebar>, window, cx| {
+                        panel.resize_sessions_sidebar_by_drag(e.event.position.x, window, cx);
+                    },
+                ))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_, _: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|panel, e: &MouseUpEvent, _window, cx| {
+                        if e.click_count == 2 {
+                            panel.reset_sessions_sidebar_width(cx);
+                            cx.stop_propagation();
+                        }
+                    }),
+                )
+                .occlude()
+        };
+
+        v_flex()
+            .relative()
+            .w(self.sessions_sidebar_width)
+            .h_full()
+            .flex_none()
+            .border_l_1()
+            .border_color(cx.theme().colors().border)
+            .child(create_resize_handle())
+            .child(
+                v_flex()
+                    .gap_2()
+                    .p_2()
+                    .child(
+                        h_flex()
+                            .id("agent-sessions-search")
+                            .h(Tab::container_height(cx))
+                            .w_full()
+                            .py_1()
+                            .px_2()
+                            .gap_2()
+                            .items_center()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(cx.theme().colors().border_variant)
+                            .bg(cx.theme().colors().editor_background)
+                            .child(
+                                Icon::new(IconName::MagnifyingGlass)
+                                    .color(Color::Muted)
+                                    .size(IconSize::Small),
+                            )
+                            .child(self.sessions_query_editor.clone())
+                            .on_click({
+                                let focus = self.sessions_query_editor.focus_handle(cx);
+                                move |_, window, cx| {
+                                    focus.focus(window, cx);
+                                    cx.stop_propagation();
+                                }
+                            }),
+                    )
+                    .child(new_agent_menu),
+            )
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .child("Agents")
+                    .text_xs()
+                    .text_color(cx.theme().colors().text_muted),
+            )
+            .children(active_history.into_iter().enumerate().map(|(ix, entry)| {
+                let is_active = matches!(&self.active_view, ActiveView::ExternalAgentThread { thread_view } if thread_view.read(cx).as_active_thread().is_some_and(|t| t.thread.read(cx).session_id() == &entry.session_id));
+                let session_id = entry.session_id.clone();
+                let session_id_for_trigger = session_id.clone();
+                let session_id_for_menu = session_id.clone();
+                let title: SharedString = self
+                    .override_title(&session_id)
+                    .or_else(|| entry.title.clone())
+                    .unwrap_or_else(|| DEFAULT_THREAD_TITLE.into());
+                let title_for_menu = title.clone();
+                let is_pinned = self.is_pinned_session(&session_id);
+                let is_completed = self.is_completed_session(&session_id);
+                let time_label = Self::format_relative_time(entry.updated_at, now);
+                let is_renaming = self.renaming_session.as_ref() == Some(&session_id);
+                let rename_editor = self.rename_editor.clone();
+
+                let live_view = self.sessions.iter().find(|view| {
+                    view.read(cx)
+                        .as_active_thread()
+                        .is_some_and(|active| active.thread.read(cx).session_id() == &session_id)
+                });
+                let is_generating = live_view.is_some_and(|view| {
+                    view.read(cx)
+                        .as_active_thread()
+                        .is_some_and(|active| active.thread.read(cx).status() != ThreadStatus::Idle)
+                });
+                let is_unread = !is_active
+                    && !is_generating
+                    && entry
+                        .updated_at
+                        .as_ref()
+                        .is_some_and(|updated| self.last_seen_ts(&session_id).is_some_and(|ts| updated.timestamp() > ts));
+
+                // PDG-style dots: one dot per spawned subagent in the most recent subagent tool call.
+                // Red = running, Green = completed.
+                let subagent_dots = live_view.and_then(|view| {
+                    let active = view.read(cx).as_active_thread()?;
+                    let thread = active.thread.read(cx);
+                    let subagent_call = thread.entries().iter().rev().find_map(|entry| match entry {
+                        acp_thread::AgentThreadEntry::ToolCall(call) if call.is_subagent() => Some(call),
+                        _ => None,
+                    })?;
+
+                    let count = subagent_call
+                        .content
+                        .iter()
+                        .filter(|c| matches!(c, acp_thread::ToolCallContent::SubagentThread(_)))
+                        .count();
+                    if count == 0 {
+                        return None;
+                    }
+
+                    let is_completed = matches!(subagent_call.status, acp_thread::ToolCallStatus::Completed);
+                    let (running, completed) = if is_completed {
+                        (0, count)
+                    } else {
+                        (count, 0)
+                    };
+                    Some((running, completed))
+                });
+
+                let bg_color = if is_active {
+                    cx.theme().colors().element_selected
+                } else {
+                    cx.theme().colors().panel_background
+                };
+
+                div()
+                    .w_full()
+                    .child(
+                        right_click_menu(("agent-session", ix))
+                            .trigger({
+                        let workspace = self.workspace.clone();
+                        move |is_menu_active, _window, cx| {
+                            let _bg_color = if is_active {
+                                cx.theme().colors().element_selected
+                            } else {
+                                cx.theme().colors().panel_background
+                            };
+                        div()
+                            .id(("session-active", ix))
+                            .w_full()
+                            .px_2()
+                            .py_1()
+                            .bg(bg_color)
+                            .when(is_menu_active, |this| this.bg(cx.theme().colors().element_hover))
+                            .tooltip({
+                                let tooltip_title = title.to_string();
+                                move |_window, cx| cx.new(|_| Tooltip::new(tooltip_title.clone())).into()
+                            })
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .w(px(14.))
+                                                    .h(px(14.))
+                                                    .flex_none()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(if is_generating {
+                                                        SpinnerLabel::new()
+                                                            .size(LabelSize::Small)
+                                                            .color(Color::Muted)
+                                                            .into_any_element()
+                                                    } else {
+                                                        Icon::new(IconName::Chat)
+                                                            .color(Color::Muted)
+                                                            .size(IconSize::XSmall)
+                                                            .into_any_element()
+                                                    }),
+                                            )
+                                            .when(is_pinned, |this| {
+                                                this.child(
+                                                    Icon::new(IconName::Pin)
+                                                        .color(Color::Muted)
+                                                        .size(IconSize::XSmall),
+                                                )
+                                            })
+                                            .child(if is_renaming {
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .px_1()
+                                                    .rounded_sm()
+                                                    .border_1()
+                                                    .border_color(cx.theme().colors().border_focused)
+                                                    .bg(cx.theme().colors().editor_background)
+                                                    .child(rename_editor.clone())
+                                                    .into_any_element()
+                                            } else {
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .child(
+                                                        Label::new(title.clone())
+                                                            .size(LabelSize::XSmall)
+                                                            .single_line()
+                                                            .truncate(),
+                                                    )
+                                                    .into_any_element()
+                                            }),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .items_center()
+                                            .flex_none()
+                                            .ml_auto()
+                                            .when_some(subagent_dots, |this, (running, completed)| {
+                                                if running > 0 || completed > 0 {
+                                                    this.child(
+                                                        h_flex()
+                                                            .gap_1()
+                                                            .mr_1()
+                                                            .children((0..running).map(|_| {
+                                                                div()
+                                                                    .w(px(6.))
+                                                                    .h(px(6.))
+                                                                    .rounded_full()
+                                                                    .bg(gpui::red())
+                                                            }))
+                                                            .children((0..completed).map(|_| {
+                                                                div()
+                                                                    .w(px(6.))
+                                                                    .h(px(6.))
+                                                                    .rounded_full()
+                                                                    .bg(gpui::green())
+                                                            })),
+                                                    )
+                                                } else {
+                                                    this
+                                                }
+                                            })
+                                            .when(is_unread, |this| {
+                                                this.child(
+                                                    div()
+                                                        .w(px(6.))
+                                                        .h(px(6.))
+                                                        .rounded_full()
+                                                        .bg(gpui::rgba(0x8B5CF6FF)),
+                                                )
+                                            })
+                                            .child(
+                                                Label::new(time_label.clone())
+                                                    .size(LabelSize::XSmall)
+                                                    .color(Color::Muted),
+                                            ),
+                                    ),
+                            )
+                            .cursor_pointer()
+                            .hover(|s| s.bg(cx.theme().colors().element_hover))
+                            .when(is_renaming, |this| {
+                                let rename_focus = rename_editor.focus_handle(cx);
+                                this.on_click(move |_, window, cx| {
+                                    rename_focus.focus(window, cx);
+                                    cx.stop_propagation();
+                                })
+                            })
+                            .when(!is_renaming, |this| {
+                                this.on_click({
+                                    let workspace = workspace.clone();
+                                    let session_id = session_id_for_trigger.clone();
+                                    move |_, window, cx| {
+                                        if let Some(workspace) = workspace.upgrade() {
+                                            workspace.update(cx, |workspace, cx| {
+                                                if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
+                                                    panel.update(cx, |panel, cx| {
+                                                        panel.activate_session(
+                                                            session_id.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
+                                            });
+                                        }
+                                    }
+                                })
+                            })
+                            .into_any_element()
+                        }
+                    })
+                    .menu({
+                        let workspace = self.workspace.clone();
+                        let title_for_menu = title_for_menu.clone();
+                        move |window, cx| {
+                            let workspace = workspace.clone();
+                            let session_id_for_menu = session_id_for_menu.clone();
+                            let title_for_menu = title_for_menu.clone();
+                            ContextMenu::build(window, cx, move |menu, _window, _cx| {
+                                menu.item(
+                                    ContextMenuEntry::new(if is_pinned { "Unpin" } else { "Pin" })
+                                        .icon(IconName::Pin)
+                                        .icon_color(Color::Muted)
+                                        .handler({
+                                            let workspace = workspace.clone();
+                                            let session_id = session_id_for_menu.clone();
+                                            move |_window, cx| {
+                                                if let Some(workspace) = workspace.upgrade() {
+                                                    workspace.update(cx, |workspace, cx| {
+                                                        if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
+                                                            panel.update(cx, |panel, cx| {
+                                                                panel.toggle_pinned_session(session_id.clone(), cx);
+                                                            });
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                        }),
+                                )
+                                .item(
+                                    ContextMenuEntry::new("Duplicate")
+                                        .icon(IconName::Copy)
+                                        .icon_color(Color::Muted)
+                                        .handler({
+                                            let workspace = workspace.clone();
+                                            let session_id = session_id_for_menu.clone();
+                                            move |window, cx| {
+                                                if let Some(workspace) = workspace.upgrade() {
+                                                    workspace.update(cx, |workspace, cx| {
+                                                        if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
+                                                            panel.update(cx, |panel, cx| {
+                                                                panel.duplicate_session(session_id.clone(), window, cx);
+                                                            });
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                        }),
+                                )
+                                .separator()
+                                .item(
+                                    ContextMenuEntry::new("Keep All")
+                                        .icon(IconName::Check)
+                                        .icon_color(Color::Muted)
+                                        .handler({
+                                            let workspace = workspace.clone();
+                                            let session_id = session_id_for_menu.clone();
+                                            move |window, cx| {
+                                                if let Some(workspace) = workspace.upgrade() {
+                                                    workspace.update(cx, |workspace, cx| {
+                                                        if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
+                                                            panel.update(cx, |panel, cx| {
+                                                                panel.activate_session(session_id.clone(), window, cx);
+                                                            });
+                                                            window.dispatch_action(KeepAll.boxed_clone(), cx);
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                        }),
+                                )
+                                .item(
+                                    ContextMenuEntry::new("Undo All")
+                                        .icon(IconName::RotateCcw)
+                                        .icon_color(Color::Muted)
+                                        .handler({
+                                            let workspace = workspace.clone();
+                                            let session_id = session_id_for_menu.clone();
+                                            move |window, cx| {
+                                                if let Some(workspace) = workspace.upgrade() {
+                                                    workspace.update(cx, |workspace, cx| {
+                                                        if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
+                                                            panel.update(cx, |panel, cx| {
+                                                                panel.activate_session(session_id.clone(), window, cx);
+                                                            });
+                                                            window.dispatch_action(RejectAll.boxed_clone(), cx);
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                        }),
+                                )
+                                .separator()
+                                .item(
+                                    ContextMenuEntry::new(if is_completed {
+                                        "Uncomplete"
+                                    } else {
+                                        "Mark as Completed"
+                                    })
+                                    .icon(IconName::Check)
+                                    .icon_color(Color::Muted)
+                                    .handler({
+                                        let workspace = workspace.clone();
+                                        let session_id = session_id_for_menu.clone();
+                                        move |_window, cx| {
+                                            if let Some(workspace) = workspace.upgrade() {
+                                                workspace.update(cx, |workspace, cx| {
+                                                    if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
+                                                        panel.update(cx, |panel, cx| {
+                                                            panel.toggle_completed_session(session_id.clone(), cx);
+                                                        });
+                                                    }
+                                                });
+                                            }
+                                        }
+                                    }),
+                                )
+                                .separator()
+                                .item(
+                                    ContextMenuEntry::new("Rename")
+                                        .icon(IconName::Pencil)
+                                        .icon_color(Color::Muted)
+                                        .handler({
+                                            let workspace = workspace.clone();
+                                            let session_id = session_id_for_menu.clone();
+                                            let title_for_menu = title_for_menu.clone();
+                                            move |window, cx| {
+                                                if let Some(workspace) = workspace.upgrade() {
+                                                    workspace.update(cx, |workspace, cx| {
+                                                        if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
+                                                            panel.update(cx, |panel, cx| {
+                                                                panel.start_rename_session(
+                                                                    session_id.clone(),
+                                                                    title_for_menu.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                        }),
+                                )
+                                .item(
+                                    ContextMenuEntry::new("Delete")
+                                        .icon(IconName::Trash)
+                                        .icon_color(Color::Muted)
+                                        .handler({
+                                            let workspace = workspace.clone();
+                                            let session_id = session_id_for_menu.clone();
+                                            move |window, cx| {
+                                                if let Some(workspace) = workspace.upgrade() {
+                                                    workspace.update(cx, |workspace, cx| {
+                                                        if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
+                                                            panel.update(cx, |panel, cx| {
+                                                                panel.delete_session(session_id.clone(), window, cx);
+                                                            });
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                        }),
+                                )
+                            })
+                        }
+                            })
+                            .into_any_element(),
+                    )
+                    .into_any_element()
+            }))
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .child("Completed")
+                    .text_xs()
+                    .text_color(cx.theme().colors().text_muted),
+            )
+            .when(completed_history.is_empty(), |this| {
+                this.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .child("No completed sessions")
+                        .text_xs()
+                        .text_color(cx.theme().colors().text_muted),
+                )
+            })
+            .when(!completed_history.is_empty(), |this| {
+                this.children(completed_history.into_iter().enumerate().map(|(ix, entry)| {
+                    let session_id = entry.session_id.clone();
+                    let session_id_for_trigger = session_id.clone();
+                    let session_id_for_menu = session_id.clone();
+                    let title: SharedString = self
+                        .override_title(&session_id)
+                        .or_else(|| entry.title.clone())
+                        .unwrap_or_else(|| DEFAULT_THREAD_TITLE.into());
+                    let title_for_menu = title.clone();
+                    let is_pinned = self.is_pinned_session(&session_id);
+                    let time_label = Self::format_relative_time(entry.updated_at, now);
+                    let is_renaming = self.renaming_session.as_ref() == Some(&session_id);
+                    let rename_editor = self.rename_editor.clone();
+                    let is_unread = entry
+                        .updated_at
+                        .as_ref()
+                        .is_some_and(|updated| self.last_seen_ts(&session_id).is_some_and(|ts| updated.timestamp() > ts));
+                    div()
+                        .w_full()
+                        .child(
+                            right_click_menu(("agent-session-completed", ix))
+                                .trigger({
+                            let workspace = self.workspace.clone();
+                            move |is_menu_active, _window, cx| {
+                            div()
+                                .id(("session-completed", ix))
+                                .w_full()
+                                .px_2()
+                                .py_1()
+                                .bg(cx.theme().colors().panel_background)
+                                .when(is_menu_active, |this| {
+                                    this.bg(cx.theme().colors().element_hover)
+                                })
+                                .tooltip({
+                                    let tooltip_title = title.to_string();
+                                    move |_window, cx| {
+                                        cx.new(|_| Tooltip::new(tooltip_title.clone())).into()
+                                    }
+                                })
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .justify_between()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            h_flex()
+                                                .gap_2()
+                                                .items_center()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .w(px(14.))
+                                                        .h(px(14.))
+                                                        .flex_none()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .child(
+                                                            Icon::new(IconName::Chat)
+                                                                .color(Color::Muted)
+                                                                .size(IconSize::XSmall),
+                                                        ),
+                                                )
+                                                .when(is_pinned, |this| {
+                                                    this.child(
+                                                        Icon::new(IconName::Pin)
+                                                            .color(Color::Muted)
+                                                            .size(IconSize::XSmall),
+                                                    )
+                                                })
+                                                .child(if is_renaming {
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .px_1()
+                                                        .rounded_sm()
+                                                        .border_1()
+                                                        .border_color(cx.theme().colors().border_focused)
+                                                        .bg(cx.theme().colors().editor_background)
+                                                        .child(rename_editor.clone())
+                                                        .into_any_element()
+                                                } else {
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .overflow_hidden()
+                                                        .child(
+                                                            Label::new(title.clone())
+                                                                .size(LabelSize::XSmall)
+                                                                .single_line()
+                                                                .truncate(),
+                                                        )
+                                                        .into_any_element()
+                                                }),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_1()
+                                                .items_center()
+                                                .flex_none()
+                                                .ml_auto()
+                                                .when(is_unread, |this| {
+                                                    this.child(
+                                                        div()
+                                                            .w(px(6.))
+                                                            .h(px(6.))
+                                                            .rounded_full()
+                                                            .bg(gpui::rgba(0x8B5CF6FF)),
+                                                    )
+                                                })
+                                                .child(
+                                                    Label::new(time_label.clone())
+                                                        .size(LabelSize::XSmall)
+                                                        .color(Color::Muted),
+                                                ),
+                                        ),
+                                )
+                                .cursor_pointer()
+                                .hover(|s| s.bg(cx.theme().colors().element_hover))
+                                .when(is_renaming, |this| {
+                                    let rename_focus = rename_editor.focus_handle(cx);
+                                    this.on_click(move |_, window, cx| {
+                                        rename_focus.focus(window, cx);
+                                        cx.stop_propagation();
+                                    })
+                                })
+                                .when(!is_renaming, |this| {
+                                    this.on_click({
+                                        let workspace = workspace.clone();
+                                        let session_id = session_id_for_trigger.clone();
+                                        move |_, window, cx| {
+                                            if let Some(workspace) = workspace.upgrade() {
+                                                workspace.update(cx, |workspace, cx| {
+                                                    if let Some(panel) =
+                                                        workspace.panel::<AgentPanel>(cx)
+                                                    {
+                                                        panel.update(cx, |panel, cx| {
+                                                            panel.activate_session(
+                                                                session_id.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }
+                                                });
+                                            }
+                                        }
+                                    })
+                                })
+                                .into_any_element()
+                            }
+                        })
+                        .menu({
+                            let workspace = self.workspace.clone();
+                            let title_for_menu = title_for_menu.clone();
+                            move |window, cx| {
+                                let workspace = workspace.clone();
+                                let session_id_for_menu = session_id_for_menu.clone();
+                                let title_for_menu = title_for_menu.clone();
+                                ContextMenu::build(window, cx, move |menu, _window, _cx| {
+                                    menu.item(
+                                        ContextMenuEntry::new(if is_pinned { "Unpin" } else { "Pin" })
+                                            .icon(IconName::Pin)
+                                            .icon_color(Color::Muted)
+                                            .handler({
+                                                let workspace = workspace.clone();
+                                                let session_id = session_id_for_menu.clone();
+                                                move |_window, cx| {
+                                                    if let Some(workspace) = workspace.upgrade() {
+                                                        workspace.update(cx, |workspace, cx| {
+                                                            if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
+                                                                panel.update(cx, |panel, cx| {
+                                                                    panel.toggle_pinned_session(session_id.clone(), cx);
+                                                                });
+                                                            }
+                                                        });
+                                                    }
+                                                }
+                                            }),
+                                    )
+                                    .item(
+                                        ContextMenuEntry::new("Duplicate")
+                                            .icon(IconName::Copy)
+                                            .icon_color(Color::Muted)
+                                            .handler({
+                                                let workspace = workspace.clone();
+                                                let session_id = session_id_for_menu.clone();
+                                                move |window, cx| {
+                                                    if let Some(workspace) = workspace.upgrade() {
+                                                        workspace.update(cx, |workspace, cx| {
+                                                            if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
+                                                                panel.update(cx, |panel, cx| {
+                                                                    panel.duplicate_session(session_id.clone(), window, cx);
+                                                                });
+                                                            }
+                                                        });
+                                                    }
+                                                }
+                                            }),
+                                    )
+                                    .separator()
+                                    .item(
+                                        ContextMenuEntry::new("Keep All")
+                                            .icon(IconName::Check)
+                                            .icon_color(Color::Muted)
+                                            .handler({
+                                                let workspace = workspace.clone();
+                                                let session_id = session_id_for_menu.clone();
+                                                move |window, cx| {
+                                                    if let Some(workspace) = workspace.upgrade() {
+                                                        workspace.update(cx, |workspace, cx| {
+                                                            if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
+                                                                panel.update(cx, |panel, cx| {
+                                                                    panel.activate_session(session_id.clone(), window, cx);
+                                                                });
+                                                                window.dispatch_action(KeepAll.boxed_clone(), cx);
+                                                            }
+                                                        });
+                                                    }
+                                                }
+                                            }),
+                                    )
+                                    .item(
+                                        ContextMenuEntry::new("Undo All")
+                                            .icon(IconName::RotateCcw)
+                                            .icon_color(Color::Muted)
+                                            .handler({
+                                                let workspace = workspace.clone();
+                                                let session_id = session_id_for_menu.clone();
+                                                move |window, cx| {
+                                                    if let Some(workspace) = workspace.upgrade() {
+                                                        workspace.update(cx, |workspace, cx| {
+                                                            if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
+                                                                panel.update(cx, |panel, cx| {
+                                                                    panel.activate_session(session_id.clone(), window, cx);
+                                                                });
+                                                                window.dispatch_action(RejectAll.boxed_clone(), cx);
+                                                            }
+                                                        });
+                                                    }
+                                                }
+                                            }),
+                                    )
+                                    .separator()
+                                    .item(
+                                        ContextMenuEntry::new("Uncomplete")
+                                            .icon(IconName::Check)
+                                            .icon_color(Color::Muted)
+                                            .handler({
+                                                let workspace = workspace.clone();
+                                                let session_id = session_id_for_menu.clone();
+                                                move |_window, cx| {
+                                                    if let Some(workspace) = workspace.upgrade() {
+                                                        workspace.update(cx, |workspace, cx| {
+                                                            if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
+                                                                panel.update(cx, |panel, cx| {
+                                                                    panel.toggle_completed_session(session_id.clone(), cx);
+                                                                });
+                                                            }
+                                                        });
+                                                    }
+                                                }
+                                            }),
+                                    )
+                                    .separator()
+                                    .item(
+                                        ContextMenuEntry::new("Rename")
+                                            .icon(IconName::Pencil)
+                                            .icon_color(Color::Muted)
+                                            .handler({
+                                                let workspace = workspace.clone();
+                                                let session_id = session_id_for_menu.clone();
+                                                let title_for_menu = title_for_menu.clone();
+                                                move |window, cx| {
+                                                    if let Some(workspace) = workspace.upgrade() {
+                                                        workspace.update(cx, |workspace, cx| {
+                                                            if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
+                                                                panel.update(cx, |panel, cx| {
+                                                                    panel.start_rename_session(
+                                                                        session_id.clone(),
+                                                                        title_for_menu.clone(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                            }
+                                                        });
+                                                    }
+                                                }
+                                            }),
+                                    )
+                                    .item(
+                                        ContextMenuEntry::new("Delete")
+                                            .icon(IconName::Trash)
+                                            .icon_color(Color::Muted)
+                                            .handler({
+                                                let workspace = workspace.clone();
+                                                let session_id = session_id_for_menu.clone();
+                                                move |window, cx| {
+                                                    if let Some(workspace) = workspace.upgrade() {
+                                                        workspace.update(cx, |workspace, cx| {
+                                                            if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
+                                                                panel.update(cx, |panel, cx| {
+                                                                    panel.delete_session(session_id.clone(), window, cx);
+                                                                });
+                                                            }
+                                                        });
+                                                    }
+                                                }
+                                            }),
+                                    )
+                                })
+                            }
+                                })
+                                .into_any_element(),
+                        )
+                        .into_any_element()
+                }))
+            })
+            .into_any_element()
+    }
 }
 
 impl Render for AgentPanel {
@@ -2988,9 +4411,42 @@ impl Render for AgentPanel {
             .children(self.render_onboarding(window, cx))
             .map(|parent| match &self.active_view {
                 ActiveView::Uninitialized => parent,
-                ActiveView::ExternalAgentThread { thread_view, .. } => parent
-                    .child(thread_view.clone())
-                    .child(self.render_drag_target(cx)),
+                ActiveView::ExternalAgentThread { thread_view, .. } => {
+                    let this = cx.entity();
+                    parent.child(
+                        div()
+                            .relative()
+                            .size_full()
+                            .child(
+                                gpui::canvas(
+                                    move |bounds, _window, cx| {
+                                        this.update(cx, |this, cx| {
+                                            if this.bounds != bounds {
+                                                this.bounds = bounds;
+                                                cx.notify();
+                                            }
+                                        })
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .size_full(),
+                            )
+                            .child(
+                                h_flex()
+                                    .size_full()
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .size_full()
+                                            .flex_1()
+                                            .child(thread_view.clone())
+                                            .child(self.render_drag_target(cx)),
+                                    )
+                                    .child(self.render_sidebar(cx)),
+                            ),
+                    )
+                }
                 ActiveView::History { kind } => match kind {
                     HistoryKind::AgentThreads => parent.child(self.acp_history.clone()),
                     HistoryKind::TextThreads => parent.child(self.text_thread_history.clone()),
