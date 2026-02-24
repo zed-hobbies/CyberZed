@@ -15,6 +15,7 @@ use sqlez::{
     connection::Connection,
     statement::Statement,
 };
+use std::path::PathBuf;
 use std::sync::Arc;
 use ui::{App, SharedString};
 use zed_env_vars::ZED_STATELESS;
@@ -23,24 +24,39 @@ pub type DbMessage = crate::Message;
 pub type DbSummary = crate::legacy_thread::DetailedSummaryState;
 pub type DbLanguageModel = crate::legacy_thread::SerializedLanguageModel;
 
+/// Metadata about the git worktree associated with an agent thread.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentGitWorktreeInfo {
+    /// The branch name in the git worktree.
+    pub branch: String,
+    /// Absolute path to the git worktree on disk.
+    pub worktree_path: std::path::PathBuf,
+    /// The base branch/commit the worktree was created from.
+    pub base_ref: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DbThreadMetadata {
     pub id: acp::SessionId,
+    pub parent_session_id: Option<acp::SessionId>,
+    #[serde(default)]
+    pub cwd: Option<PathBuf>,
     #[serde(alias = "summary")]
     pub title: SharedString,
     pub updated_at: DateTime<Utc>,
-    #[serde(default)]
-    pub cwd: Option<std::path::PathBuf>,
+    /// Denormalized from `DbThread::git_worktree_info.branch` for efficient
+    /// listing without decompressing thread data. The blob is the source of
+    /// truth; this column is populated on save for query convenience.
+    pub worktree_branch: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DbThread {
     pub title: SharedString,
+    #[serde(default)]
+    pub cwd: Option<PathBuf>,
     pub messages: Vec<DbMessage>,
     pub updated_at: DateTime<Utc>,
-    /// Absolute cwd (project root) for scoping thread history.
-    #[serde(default)]
-    pub cwd: Option<std::path::PathBuf>,
     #[serde(default)]
     pub detailed_summary: Option<SharedString>,
     #[serde(default)]
@@ -55,6 +71,10 @@ pub struct DbThread {
     pub profile: Option<AgentProfileId>,
     #[serde(default)]
     pub imported: bool,
+    #[serde(default)]
+    pub subagent_context: Option<crate::SubagentContext>,
+    #[serde(default)]
+    pub git_worktree_info: Option<AgentGitWorktreeInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,9 +103,9 @@ impl SharedThread {
     pub fn to_db_thread(self) -> DbThread {
         DbThread {
             title: format!("🔗 {}", self.title).into(),
+            cwd: None,
             messages: self.messages,
             updated_at: self.updated_at,
-            cwd: None,
             detailed_summary: None,
             initial_project_snapshot: None,
             cumulative_token_usage: Default::default(),
@@ -93,6 +113,8 @@ impl SharedThread {
             model: self.model,
             profile: None,
             imported: true,
+            subagent_context: None,
+            git_worktree_info: None,
         }
     }
 
@@ -253,9 +275,9 @@ impl DbThread {
 
         Ok(Self {
             title: thread.summary,
+            cwd: None,
             messages,
             updated_at: thread.updated_at,
-            cwd: None,
             detailed_summary: match thread.detailed_summary_state {
                 crate::legacy_thread::DetailedSummaryState::NotGenerated
                 | crate::legacy_thread::DetailedSummaryState::Generating => None,
@@ -267,6 +289,8 @@ impl DbThread {
             model: thread.model,
             profile: thread.profile,
             imported: false,
+            subagent_context: None,
+            git_worktree_info: None,
         })
     }
 }
@@ -357,7 +381,6 @@ impl ThreadsDatabase {
             CREATE TABLE IF NOT EXISTS threads (
                 id TEXT PRIMARY KEY,
                 summary TEXT NOT NULL,
-                cwd TEXT,
                 updated_at TEXT NOT NULL,
                 data_type TEXT NOT NULL,
                 data BLOB NOT NULL
@@ -365,15 +388,25 @@ impl ThreadsDatabase {
         "})?()
         .map_err(|e| anyhow!("Failed to create threads table: {}", e))?;
 
-        // Backfill schema for older DBs (add cwd column if missing).
-        // Ignore errors when the column already exists.
-        if let Err(err) = connection.exec(indoc! {"
+        if let Ok(mut s) = connection.exec(indoc! {"
+            ALTER TABLE threads ADD COLUMN parent_id TEXT
+        "})
+        {
+            s().ok();
+        }
+
+        if let Ok(mut s) = connection.exec(indoc! {"
+            ALTER TABLE threads ADD COLUMN worktree_branch TEXT
+        "})
+        {
+            s().ok();
+        }
+
+        if let Ok(mut s) = connection.exec(indoc! {"
             ALTER TABLE threads ADD COLUMN cwd TEXT
-        "})?() {
-            let msg = err.to_string().to_lowercase();
-            if !msg.contains("duplicate") && !msg.contains("exists") && !msg.contains("already") {
-                return Err(anyhow!("Failed to migrate threads table (add cwd): {}", err));
-            }
+        "})
+        {
+            s().ok();
         }
 
         let db = Self {
@@ -399,8 +432,19 @@ impl ThreadsDatabase {
         }
 
         let title = thread.title.to_string();
-        let cwd = thread.cwd.clone().map(|p| p.to_string_lossy().into_owned());
         let updated_at = thread.updated_at.to_rfc3339();
+        let parent_id = thread
+            .subagent_context
+            .as_ref()
+            .map(|ctx| ctx.parent_thread_id.0.clone());
+        let worktree_branch = thread
+            .git_worktree_info
+            .as_ref()
+            .map(|info| info.branch.clone());
+        let cwd = thread
+            .cwd
+            .as_ref()
+            .map(|cwd| cwd.to_string_lossy().into_owned());
         let json_data = serde_json::to_string(&SerializedThread {
             thread,
             version: DbThread::VERSION,
@@ -412,14 +456,29 @@ impl ThreadsDatabase {
         let data_type = DataType::Zstd;
         let data = compressed;
 
-        let mut insert =
-            connection.exec_bound::<(Arc<str>, String, Option<String>, String, DataType, Vec<u8>)>(
-                indoc! {"
-            INSERT OR REPLACE INTO threads (id, summary, cwd, updated_at, data_type, data)
-            VALUES (?, ?, ?, ?, ?, ?)
+        let mut insert = connection.exec_bound::<(
+            Arc<str>,
+            Option<Arc<str>>,
+            Option<String>,
+            Option<String>,
+            String,
+            String,
+            DataType,
+            Vec<u8>,
+        )>(indoc! {"
+            INSERT OR REPLACE INTO threads (id, parent_id, worktree_branch, cwd, summary, updated_at, data_type, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         "})?;
 
-        insert((id.0, title, cwd, updated_at, data_type, data))?;
+        insert((
+            id.0,
+            parent_id,
+            worktree_branch,
+            cwd,
+            title,
+            updated_at,
+            data_type,
+            data,
+        ))?;
 
         Ok(())
     }
@@ -430,20 +489,22 @@ impl ThreadsDatabase {
         self.executor.spawn(async move {
             let connection = connection.lock();
 
-            let mut select =
-                connection.select_bound::<(), (Arc<str>, String, Option<String>, String)>(indoc! {"
-                SELECT id, summary, cwd, updated_at FROM threads ORDER BY updated_at DESC
+            let mut select = connection
+                .select_bound::<(), (Arc<str>, Option<Arc<str>>, Option<String>, Option<String>, String, String)>(indoc! {"
+                SELECT id, parent_id, worktree_branch, cwd, summary, updated_at FROM threads ORDER BY updated_at DESC
             "})?;
 
             let rows = select(())?;
             let mut threads = Vec::new();
 
-            for (id, summary, cwd, updated_at) in rows {
+            for (id, parent_id, worktree_branch, cwd, summary, updated_at) in rows {
                 threads.push(DbThreadMetadata {
                     id: acp::SessionId::new(id),
+                    parent_session_id: parent_id.map(acp::SessionId::new),
+                    cwd: cwd.map(PathBuf::from),
                     title: summary.into(),
                     updated_at: DateTime::parse_from_rfc3339(&updated_at)?.with_timezone(&Utc),
-                    cwd: cwd.map(std::path::PathBuf::from),
+                    worktree_branch,
                 });
             }
 
@@ -567,6 +628,7 @@ mod tests {
     fn make_thread(title: &str, updated_at: DateTime<Utc>) -> DbThread {
         DbThread {
             title: title.to_string().into(),
+            cwd: None,
             messages: Vec::new(),
             updated_at,
             detailed_summary: None,
@@ -576,6 +638,8 @@ mod tests {
             model: None,
             profile: None,
             imported: false,
+            subagent_context: None,
+            git_worktree_info: None,
         }
     }
 
@@ -640,6 +704,173 @@ mod tests {
         assert_eq!(
             entries[0].updated_at,
             Utc.with_ymd_and_hms(2024, 1, 2, 0, 0, 0).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_subagent_context_defaults_to_none() {
+        let json = r#"{
+            "title": "Old Thread",
+            "messages": [],
+            "updated_at": "2024-01-01T00:00:00Z"
+        }"#;
+
+        let db_thread: DbThread = serde_json::from_str(json).expect("Failed to deserialize");
+
+        assert!(
+            db_thread.subagent_context.is_none(),
+            "Legacy threads without subagent_context should default to None"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_subagent_context_roundtrips_through_save_load(cx: &mut TestAppContext) {
+        let database = ThreadsDatabase::new(cx.executor()).unwrap();
+
+        let parent_id = session_id("parent-thread");
+        let child_id = session_id("child-thread");
+
+        let mut child_thread = make_thread(
+            "Subagent Thread",
+            Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap(),
+        );
+        child_thread.subagent_context = Some(crate::SubagentContext {
+            parent_thread_id: parent_id.clone(),
+            depth: 2,
+        });
+
+        database
+            .save_thread(child_id.clone(), child_thread)
+            .await
+            .unwrap();
+
+        let loaded = database
+            .load_thread(child_id)
+            .await
+            .unwrap()
+            .expect("thread should exist");
+
+        let context = loaded
+            .subagent_context
+            .expect("subagent_context should be restored");
+        assert_eq!(context.parent_thread_id, parent_id);
+        assert_eq!(context.depth, 2);
+    }
+
+    #[gpui::test]
+    async fn test_non_subagent_thread_has_no_subagent_context(cx: &mut TestAppContext) {
+        let database = ThreadsDatabase::new(cx.executor()).unwrap();
+
+        let thread_id = session_id("regular-thread");
+        let thread = make_thread(
+            "Regular Thread",
+            Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap(),
+        );
+
+        database
+            .save_thread(thread_id.clone(), thread)
+            .await
+            .unwrap();
+
+        let loaded = database
+            .load_thread(thread_id)
+            .await
+            .unwrap()
+            .expect("thread should exist");
+
+        assert!(
+            loaded.subagent_context.is_none(),
+            "Regular threads should have no subagent_context"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_git_worktree_info_roundtrip(cx: &mut TestAppContext) {
+        let database = ThreadsDatabase::new(cx.executor()).unwrap();
+
+        let thread_id = session_id("worktree-thread");
+        let mut thread = make_thread(
+            "Worktree Thread",
+            Utc.with_ymd_and_hms(2024, 6, 15, 12, 0, 0).unwrap(),
+        );
+        thread.git_worktree_info = Some(AgentGitWorktreeInfo {
+            branch: "zed/agent/a4Xiu".to_string(),
+            worktree_path: std::path::PathBuf::from("/repo/worktrees/zed/agent/a4Xiu"),
+            base_ref: "main".to_string(),
+        });
+
+        database
+            .save_thread(thread_id.clone(), thread)
+            .await
+            .unwrap();
+
+        let loaded = database
+            .load_thread(thread_id)
+            .await
+            .unwrap()
+            .expect("thread should exist");
+
+        let info = loaded
+            .git_worktree_info
+            .expect("git_worktree_info should be restored");
+        assert_eq!(info.branch, "zed/agent/a4Xiu");
+        assert_eq!(
+            info.worktree_path,
+            std::path::PathBuf::from("/repo/worktrees/zed/agent/a4Xiu")
+        );
+        assert_eq!(info.base_ref, "main");
+    }
+
+    #[gpui::test]
+    async fn test_session_list_includes_worktree_meta(cx: &mut TestAppContext) {
+        let database = ThreadsDatabase::new(cx.executor()).unwrap();
+
+        // Save a thread with worktree info
+        let worktree_id = session_id("wt-thread");
+        let mut worktree_thread = make_thread(
+            "With Worktree",
+            Utc.with_ymd_and_hms(2024, 6, 15, 12, 0, 0).unwrap(),
+        );
+        worktree_thread.git_worktree_info = Some(AgentGitWorktreeInfo {
+            branch: "zed/agent/bR9kz".to_string(),
+            worktree_path: std::path::PathBuf::from("/repo/worktrees/zed/agent/bR9kz"),
+            base_ref: "develop".to_string(),
+        });
+
+        database
+            .save_thread(worktree_id.clone(), worktree_thread)
+            .await
+            .unwrap();
+
+        // Save a thread without worktree info
+        let plain_id = session_id("plain-thread");
+        let plain_thread = make_thread(
+            "Without Worktree",
+            Utc.with_ymd_and_hms(2024, 6, 15, 11, 0, 0).unwrap(),
+        );
+
+        database
+            .save_thread(plain_id.clone(), plain_thread)
+            .await
+            .unwrap();
+
+        // List threads and verify worktree_branch is populated correctly
+        let threads = database.list_threads().await.unwrap();
+        assert_eq!(threads.len(), 2);
+
+        let wt_entry = threads
+            .iter()
+            .find(|t| t.id == worktree_id)
+            .expect("should find worktree thread");
+        assert_eq!(wt_entry.worktree_branch.as_deref(), Some("zed/agent/bR9kz"));
+
+        let plain_entry = threads
+            .iter()
+            .find(|t| t.id == plain_id)
+            .expect("should find plain thread");
+        assert!(
+            plain_entry.worktree_branch.is_none(),
+            "plain thread should have no worktree_branch"
         );
     }
 }

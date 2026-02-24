@@ -3,18 +3,12 @@ mod diff;
 mod mention;
 mod terminal;
 
-use agent_settings::AgentSettings;
-
 /// Key used in ACP ToolCall meta to store the tool's programmatic name.
 /// This is a workaround since ACP's ToolCall doesn't have a dedicated name field.
 pub const TOOL_NAME_META_KEY: &str = "tool_name";
 
-/// The tool name for subagent spawning
-pub const SUBAGENT_TOOL_NAME: &str = "subagent";
-
-/// The tool name for proposing a plan
-pub const PROPOSE_PLAN_TOOL_NAME: &str = "propose_plan";
-pub const ASK_CLARIFICATION_TOOL_NAME: &str = "ask_clarification";
+/// Key used in ACP ToolCall meta to store the session id when a subagent is spawned.
+pub const SUBAGENT_SESSION_ID_META_KEY: &str = "subagent_session_id";
 
 /// Helper to extract tool name from ACP meta
 pub fn tool_name_from_meta(meta: &Option<acp::Meta>) -> Option<SharedString> {
@@ -22,6 +16,14 @@ pub fn tool_name_from_meta(meta: &Option<acp::Meta>) -> Option<SharedString> {
         .and_then(|m| m.get(TOOL_NAME_META_KEY))
         .and_then(|v| v.as_str())
         .map(|s| SharedString::from(s.to_owned()))
+}
+
+/// Helper to extract subagent session id from ACP meta
+pub fn subagent_session_id_from_meta(meta: &Option<acp::Meta>) -> Option<acp::SessionId> {
+    meta.as_ref()
+        .and_then(|m| m.get(SUBAGENT_SESSION_ID_META_KEY))
+        .and_then(|v| v.as_str())
+        .map(|s| acp::SessionId::from(s.to_string()))
 }
 
 /// Helper to create meta with tool name
@@ -36,7 +38,7 @@ pub use mention::*;
 use project::lsp_store::{FormatTrigger, LspFormatTarget};
 use serde::{Deserialize, Serialize};
 use serde_json::to_string_pretty;
-use settings::Settings as _;
+
 use task::{Shell, ShellBuilder};
 pub use terminal::*;
 
@@ -220,6 +222,7 @@ pub struct ToolCall {
     pub raw_input_markdown: Option<Entity<Markdown>>,
     pub raw_output: Option<serde_json::Value>,
     pub tool_name: Option<SharedString>,
+    pub subagent_session_id: Option<acp::SessionId>,
 }
 
 impl ToolCall {
@@ -258,23 +261,7 @@ impl ToolCall {
 
         let tool_name = tool_name_from_meta(&tool_call.meta);
 
-        if tool_name
-            .as_ref()
-            .is_some_and(|n| n.as_ref() == PROPOSE_PLAN_TOOL_NAME)
-            && let Some(raw_input) = tool_call.raw_input.as_ref()
-            && let Some(plan) = propose_plan_content_from_raw_input(raw_input)
-        {
-            content.insert(0, ToolCallContent::Plan(plan));
-        }
-
-        if tool_name
-            .as_ref()
-            .is_some_and(|n| n.as_ref() == ASK_CLARIFICATION_TOOL_NAME)
-            && let Some(raw_input) = tool_call.raw_input.as_ref()
-            && let Some(clarification) = clarification_content_from_raw_input(raw_input)
-        {
-            content.insert(0, ToolCallContent::Clarification(clarification));
-        }
+        let subagent_session = subagent_session_id_from_meta(&tool_call.meta);
 
         let result = Self {
             id: tool_call.tool_call_id,
@@ -289,6 +276,7 @@ impl ToolCall {
             raw_input_markdown,
             raw_output: tool_call.raw_output,
             tool_name,
+            subagent_session_id: subagent_session,
         };
         Ok(result)
     }
@@ -296,6 +284,7 @@ impl ToolCall {
     fn update_fields(
         &mut self,
         fields: acp::ToolCallUpdateFields,
+        meta: Option<acp::Meta>,
         language_registry: Arc<LanguageRegistry>,
         path_style: PathStyle,
         terminals: &HashMap<acp::TerminalId, Entity<Terminal>>,
@@ -320,7 +309,18 @@ impl ToolCall {
             self.status = status.into();
         }
 
+        if let Some(subagent_session_id) = subagent_session_id_from_meta(&meta) {
+            self.subagent_session_id = Some(subagent_session_id);
+        }
+
         if let Some(title) = title {
+            if self.kind == acp::ToolKind::Execute {
+                for terminal in self.terminals() {
+                    terminal.update(cx, |terminal, cx| {
+                        terminal.update_command_label(&title, cx);
+                    });
+                }
+            }
             self.label.update(cx, |label, cx| {
                 if self.kind == acp::ToolKind::Execute {
                     label.replace(title, cx);
@@ -369,43 +369,6 @@ impl ToolCall {
             self.raw_input = Some(raw_input);
         }
 
-        if self
-            .tool_name
-            .as_ref()
-            .is_some_and(|n| n.as_ref() == PROPOSE_PLAN_TOOL_NAME)
-            && let Some(raw_input) = self.raw_input.as_ref()
-            && let Some(plan) = propose_plan_content_from_raw_input(raw_input)
-        {
-            if let Some(ix) = self
-                .content
-                .iter()
-                .position(|c| matches!(c, ToolCallContent::Plan(_)))
-            {
-                self.content[ix] = ToolCallContent::Plan(plan);
-            } else {
-                self.content.insert(0, ToolCallContent::Plan(plan));
-            }
-        }
-
-        if self
-            .tool_name
-            .as_ref()
-            .is_some_and(|n| n.as_ref() == ASK_CLARIFICATION_TOOL_NAME)
-            && let Some(raw_input) = self.raw_input.as_ref()
-            && let Some(clarification) = clarification_content_from_raw_input(raw_input)
-        {
-            if let Some(ix) = self
-                .content
-                .iter()
-                .position(|c| matches!(c, ToolCallContent::Clarification(_)))
-            {
-                self.content[ix] = ToolCallContent::Clarification(clarification);
-            } else {
-                self.content
-                    .insert(0, ToolCallContent::Clarification(clarification));
-            }
-        }
-
         if let Some(raw_output) = raw_output {
             if self.content.is_empty()
                 && let Some(markdown) = markdown_for_raw_output(&raw_output, &language_registry, cx)
@@ -425,9 +388,6 @@ impl ToolCall {
             ToolCallContent::Diff(diff) => Some(diff),
             ToolCallContent::ContentBlock(_) => None,
             ToolCallContent::Terminal(_) => None,
-            ToolCallContent::SubagentThread(_) => None,
-            ToolCallContent::Plan(_) => None,
-            ToolCallContent::Clarification(_) => None,
         })
     }
 
@@ -436,26 +396,12 @@ impl ToolCall {
             ToolCallContent::Terminal(terminal) => Some(terminal),
             ToolCallContent::ContentBlock(_) => None,
             ToolCallContent::Diff(_) => None,
-            ToolCallContent::SubagentThread(_) => None,
-            ToolCallContent::Plan(_) => None,
-            ToolCallContent::Clarification(_) => None,
-        })
-    }
-
-    pub fn subagent_thread(&self) -> Option<&Entity<AcpThread>> {
-        self.content.iter().find_map(|content| match content {
-            ToolCallContent::SubagentThread(thread) => Some(thread),
-            _ => None,
         })
     }
 
     pub fn is_subagent(&self) -> bool {
-        matches!(self.kind, acp::ToolKind::Other)
-            && self
-                .tool_name
-                .as_ref()
-                .map(|n| n.as_ref() == SUBAGENT_TOOL_NAME)
-                .unwrap_or(false)
+        self.tool_name.as_ref().is_some_and(|s| s == "spawn_agent")
+            || self.subagent_session_id.is_some()
     }
 
     pub fn to_markdown(&self, cx: &App) -> String {
@@ -751,49 +697,6 @@ pub enum ToolCallContent {
     ContentBlock(ContentBlock),
     Diff(Entity<Diff>),
     Terminal(Entity<Terminal>),
-    SubagentThread(Entity<AcpThread>),
-    Plan(ProposePlanContent),
-    Clarification(ClarificationContent),
-}
-
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
-pub struct ClarificationContent {
-    pub questions: Vec<Question>,
-}
-
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
-pub struct Question {
-    pub question: String,
-    #[serde(default)]
-    pub options: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
-pub struct ProposePlanContent {
-    pub thinking: String,
-    pub proposed_modules: Vec<PlanModule>,
-    pub risk_assessment: String,
-}
-
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
-pub struct PlanModule {
-    pub name: String,
-    pub description: String,
-    pub dependencies: Vec<String>,
-    #[serde(default)]
-    pub execution_tier: Option<String>,
-}
-
-fn propose_plan_content_from_raw_input(
-    raw_input: &serde_json::Value,
-) -> Option<ProposePlanContent> {
-    serde_json::from_value(raw_input.clone()).ok()
-}
-
-fn clarification_content_from_raw_input(
-    raw_input: &serde_json::Value,
-) -> Option<ClarificationContent> {
-    serde_json::from_value(raw_input.clone()).ok()
 }
 
 impl ToolCallContent {
@@ -865,39 +768,12 @@ impl ToolCallContent {
             Self::ContentBlock(content) => content.to_markdown(cx).to_string(),
             Self::Diff(diff) => diff.read(cx).to_markdown(cx),
             Self::Terminal(terminal) => terminal.read(cx).to_markdown(cx),
-            Self::SubagentThread(thread) => thread.read(cx).to_markdown(cx),
-            Self::Plan(plan) => format!("Plan proposed: {} modules", plan.proposed_modules.len()),
-            Self::Clarification(clarification) => format!(
-                "Clarification requested: {} questions",
-                clarification.questions.len()
-            ),
         }
     }
 
     pub fn image(&self) -> Option<&Arc<gpui::Image>> {
         match self {
             Self::ContentBlock(content) => content.image(),
-            _ => None,
-        }
-    }
-
-    pub fn subagent_thread(&self) -> Option<&Entity<AcpThread>> {
-        match self {
-            Self::SubagentThread(thread) => Some(thread),
-            _ => None,
-        }
-    }
-
-    pub fn plan(&self) -> Option<&ProposePlanContent> {
-        match self {
-            Self::Plan(plan) => Some(plan),
-            _ => None,
-        }
-    }
-
-    pub fn clarification(&self) -> Option<&ClarificationContent> {
-        match self {
-            Self::Clarification(clarification) => Some(clarification),
             _ => None,
         }
     }
@@ -908,8 +784,6 @@ pub enum ToolCallUpdate {
     UpdateFields(acp::ToolCallUpdate),
     UpdateDiff(ToolCallUpdateDiff),
     UpdateTerminal(ToolCallUpdateTerminal),
-    UpdateSubagentThread(ToolCallUpdateSubagentThread),
-    UpdatePlan(ToolCallUpdatePlan),
 }
 
 impl ToolCallUpdate {
@@ -918,8 +792,6 @@ impl ToolCallUpdate {
             Self::UpdateFields(update) => &update.tool_call_id,
             Self::UpdateDiff(diff) => &diff.id,
             Self::UpdateTerminal(terminal) => &terminal.id,
-            Self::UpdateSubagentThread(subagent) => &subagent.id,
-            Self::UpdatePlan(plan) => &plan.id,
         }
     }
 }
@@ -952,30 +824,6 @@ impl From<ToolCallUpdateTerminal> for ToolCallUpdate {
 pub struct ToolCallUpdateTerminal {
     pub id: acp::ToolCallId,
     pub terminal: Entity<Terminal>,
-}
-
-impl From<ToolCallUpdateSubagentThread> for ToolCallUpdate {
-    fn from(subagent: ToolCallUpdateSubagentThread) -> Self {
-        Self::UpdateSubagentThread(subagent)
-    }
-}
-
-#[derive(Debug, PartialEq)]
-pub struct ToolCallUpdateSubagentThread {
-    pub id: acp::ToolCallId,
-    pub thread: Entity<AcpThread>,
-}
-
-impl From<ToolCallUpdatePlan> for ToolCallUpdate {
-    fn from(plan: ToolCallUpdatePlan) -> Self {
-        Self::UpdatePlan(plan)
-    }
-}
-
-#[derive(Debug, PartialEq)]
-pub struct ToolCallUpdatePlan {
-    pub id: acp::ToolCallId,
-    pub content: ProposePlanContent,
 }
 
 #[derive(Debug, Default)]
@@ -1044,17 +892,20 @@ pub struct TokenUsage {
     pub used_tokens: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    pub max_output_tokens: Option<u64>,
 }
+
+pub const TOKEN_USAGE_WARNING_THRESHOLD: f32 = 0.8;
 
 impl TokenUsage {
     pub fn ratio(&self) -> TokenUsageRatio {
         #[cfg(debug_assertions)]
         let warning_threshold: f32 = std::env::var("ZED_THREAD_WARNING_THRESHOLD")
-            .unwrap_or("0.8".to_string())
+            .unwrap_or(TOKEN_USAGE_WARNING_THRESHOLD.to_string())
             .parse()
             .unwrap();
         #[cfg(not(debug_assertions))]
-        let warning_threshold: f32 = 0.8;
+        let warning_threshold: f32 = TOKEN_USAGE_WARNING_THRESHOLD;
 
         // When the maximum is unknown because there is no selected model,
         // avoid showing the token limit warning.
@@ -1070,7 +921,7 @@ impl TokenUsage {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TokenUsageRatio {
     Normal,
     Warning,
@@ -1086,14 +937,21 @@ pub struct RetryStatus {
     pub duration: Duration,
 }
 
+struct RunningTurn {
+    id: u32,
+    send_task: Task<()>,
+}
+
 pub struct AcpThread {
+    parent_session_id: Option<acp::SessionId>,
     title: SharedString,
     entries: Vec<AgentThreadEntry>,
     plan: Plan,
     project: Entity<Project>,
     action_log: Entity<ActionLog>,
     shared_buffers: HashMap<Entity<Buffer>, BufferSnapshot>,
-    send_task: Option<Task<()>>,
+    turn_id: u32,
+    running_turn: Option<RunningTurn>,
     connection: Rc<dyn AgentConnection>,
     session_id: acp::SessionId,
     token_usage: Option<TokenUsage>,
@@ -1102,15 +960,7 @@ pub struct AcpThread {
     terminals: HashMap<acp::TerminalId, Entity<Terminal>>,
     pending_terminal_output: HashMap<acp::TerminalId, Vec<Vec<u8>>>,
     pending_terminal_exit: HashMap<acp::TerminalId, acp::TerminalExitStatus>,
-    // subagent cancellation fields
-    user_stopped: Arc<std::sync::atomic::AtomicBool>,
-    user_stop_tx: watch::Sender<bool>,
-    /// Count of running subagents (transient, not persisted)
-    running_subagent_count: usize,
-    /// Count of completed subagents (transient, not persisted)
-    completed_subagent_count: usize,
-    /// 当前对话的工具自动允许覆盖：Some(true)=全托管，Some(false)=需要确认，None=跟随全局设置
-    always_allow_tool_actions_override: Option<bool>,
+    had_error: bool,
 }
 
 impl From<&AcpThread> for ActionLogTelemetry {
@@ -1129,8 +979,10 @@ pub enum AcpThreadEvent {
     TokenUsageUpdated,
     EntryUpdated(usize),
     EntriesRemoved(Range<usize>),
-    ToolAuthorizationRequired,
+    ToolAuthorizationRequested(acp::ToolCallId),
+    ToolAuthorizationReceived(acp::ToolCallId),
     Retry(RetryStatus),
+    SubagentSpawned(acp::SessionId),
     Stopped,
     Error,
     LoadError(LoadError),
@@ -1307,6 +1159,7 @@ impl Error for LoadError {}
 
 impl AcpThread {
     pub fn new(
+        parent_session_id: Option<acp::SessionId>,
         title: impl Into<SharedString>,
         connection: Rc<dyn AgentConnection>,
         project: Entity<Project>,
@@ -1326,16 +1179,16 @@ impl AcpThread {
             }
         });
 
-        let (user_stop_tx, _user_stop_rx) = watch::channel(false);
-
         Self {
+            parent_session_id,
             action_log,
             shared_buffers: Default::default(),
             entries: Default::default(),
             plan: Default::default(),
             title: title.into(),
             project,
-            send_task: None,
+            running_turn: None,
+            turn_id: 0,
             connection,
             session_id,
             token_usage: None,
@@ -1344,57 +1197,16 @@ impl AcpThread {
             terminals: HashMap::default(),
             pending_terminal_output: HashMap::default(),
             pending_terminal_exit: HashMap::default(),
-            user_stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            user_stop_tx,
-            running_subagent_count: 0,
-            completed_subagent_count: 0,
-            always_allow_tool_actions_override: None,
+            had_error: false,
         }
     }
 
-    pub fn always_allow_tool_actions_override(&self) -> Option<bool> {
-        self.always_allow_tool_actions_override
-    }
-
-    pub fn set_always_allow_tool_actions_override(
-        &mut self,
-        value: Option<bool>,
-        cx: &mut Context<Self>,
-    ) {
-        self.always_allow_tool_actions_override = value;
-        cx.notify();
+    pub fn parent_session_id(&self) -> Option<&acp::SessionId> {
+        self.parent_session_id.as_ref()
     }
 
     pub fn prompt_capabilities(&self) -> acp::PromptCapabilities {
         self.prompt_capabilities.clone()
-    }
-
-    /// Marks this thread as stopped by user action and signals any listeners.
-    pub fn stop_by_user(&mut self) {
-        self.user_stopped
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        self.user_stop_tx.send(true).ok();
-    }
-
-    pub fn was_stopped_by_user(&self) -> bool {
-        self.user_stopped.load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    pub fn user_stop_receiver(&self) -> watch::Receiver<bool> {
-        self.user_stop_tx.receiver()
-    }
-
-    pub fn running_subagent_count(&self) -> usize {
-        self.running_subagent_count
-    }
-
-    pub fn completed_subagent_count(&self) -> usize {
-        self.completed_subagent_count
-    }
-
-    pub fn set_subagent_counts(&mut self, running: usize, completed: usize) {
-        self.running_subagent_count = running;
-        self.completed_subagent_count = completed;
     }
 
     pub fn connection(&self) -> &Rc<dyn AgentConnection> {
@@ -1422,11 +1234,29 @@ impl AcpThread {
     }
 
     pub fn status(&self) -> ThreadStatus {
-        if self.send_task.is_some() {
+        if self.running_turn.is_some() {
             ThreadStatus::Generating
         } else {
             ThreadStatus::Idle
         }
+    }
+
+    pub fn had_error(&self) -> bool {
+        self.had_error
+    }
+
+    pub fn is_waiting_for_confirmation(&self) -> bool {
+        for entry in self.entries.iter().rev() {
+            match entry {
+                AgentThreadEntry::UserMessage(_) => return false,
+                AgentThreadEntry::ToolCall(ToolCall {
+                    status: ToolCallStatus::WaitingForConfirmation { .. },
+                    ..
+                }) => return true,
+                AgentThreadEntry::ToolCall(_) | AgentThreadEntry::AssistantMessage(_) => {}
+            }
+        }
+        false
     }
 
     pub fn token_usage(&self) -> Option<&TokenUsage> {
@@ -1652,6 +1482,10 @@ impl AcpThread {
         Task::ready(Ok(()))
     }
 
+    pub fn subagent_spawned(&mut self, session_id: acp::SessionId, cx: &mut Context<Self>) {
+        cx.emit(AcpThreadEvent::SubagentSpawned(session_id));
+    }
+
     pub fn update_token_usage(&mut self, usage: Option<TokenUsage>, cx: &mut Context<Self>) {
         self.token_usage = usage;
         cx.emit(AcpThreadEvent::TokenUsageUpdated);
@@ -1669,8 +1503,6 @@ impl AcpThread {
         let update = update.into();
         let languages = self.project.read(cx).languages().clone();
         let path_style = self.project.read(cx).path_style(cx);
-
-        let mut resolve_locations_for: Option<acp::ToolCallId> = None;
 
         let ix = match self.index_for_tool_call(update.id()) {
             Some(ix) => ix,
@@ -1693,6 +1525,7 @@ impl AcpThread {
                     raw_input_markdown: None,
                     raw_output: None,
                     tool_name: None,
+                    subagent_session_id: None,
                 };
                 self.push_entry(AgentThreadEntry::ToolCall(failed_tool_call), cx);
                 return Ok(());
@@ -1704,38 +1537,17 @@ impl AcpThread {
 
         match update {
             ToolCallUpdate::UpdateFields(update) => {
-                let was_terminal = matches!(
-                    call.status,
-                    ToolCallStatus::Completed
-                        | ToolCallStatus::Failed
-                        | ToolCallStatus::Rejected
-                        | ToolCallStatus::Canceled
-                );
                 let location_updated = update.fields.locations.is_some();
-                call.update_fields(update.fields, languages, path_style, &self.terminals, cx)?;
+                call.update_fields(
+                    update.fields,
+                    update.meta,
+                    languages,
+                    path_style,
+                    &self.terminals,
+                    cx,
+                )?;
                 if location_updated {
-                    resolve_locations_for = Some(update.tool_call_id);
-                }
-                let is_terminal = matches!(
-                    call.status,
-                    ToolCallStatus::Completed
-                        | ToolCallStatus::Failed
-                        | ToolCallStatus::Rejected
-                        | ToolCallStatus::Canceled
-                );
-                if is_terminal && !was_terminal {
-                    let subagent_count = call
-                        .content
-                        .iter()
-                        .filter(|c| matches!(c, ToolCallContent::SubagentThread(_)))
-                        .count();
-                    if subagent_count > 0 {
-                        self.running_subagent_count =
-                            self.running_subagent_count.saturating_sub(subagent_count);
-                        if matches!(call.status, ToolCallStatus::Completed) {
-                            self.completed_subagent_count += subagent_count;
-                        }
-                    }
+                    self.resolve_locations(update.tool_call_id, cx);
                 }
             }
             ToolCallUpdate::UpdateDiff(update) => {
@@ -1747,28 +1559,6 @@ impl AcpThread {
                 call.content
                     .push(ToolCallContent::Terminal(update.terminal));
             }
-            ToolCallUpdate::UpdateSubagentThread(update) => {
-                let is_duplicate = call.content.iter().any(|c| {
-                    matches!(c, ToolCallContent::SubagentThread(existing) if existing == &update.thread)
-                });
-                debug_assert!(
-                    !is_duplicate,
-                    "Duplicate SubagentThread update for the same AcpThread entity"
-                );
-                if !is_duplicate {
-                    call.content
-                        .push(ToolCallContent::SubagentThread(update.thread));
-                    self.running_subagent_count += 1;
-                }
-            }
-            ToolCallUpdate::UpdatePlan(update) => {
-                call.content.clear();
-                call.content.push(ToolCallContent::Plan(update.content));
-            }
-        }
-
-        if let Some(tool_call_id) = resolve_locations_for {
-            self.resolve_locations(tool_call_id, cx);
         }
 
         cx.emit(AcpThreadEvent::EntryUpdated(ix));
@@ -1820,6 +1610,7 @@ impl AcpThread {
 
             call.update_fields(
                 update.fields,
+                update.meta,
                 language_registry,
                 path_style,
                 &self.terminals,
@@ -1878,7 +1669,7 @@ impl AcpThread {
             })
     }
 
-    pub fn tool_call(&mut self, id: &acp::ToolCallId) -> Option<(usize, &ToolCall)> {
+    pub fn tool_call(&self, id: &acp::ToolCallId) -> Option<(usize, &ToolCall)> {
         self.entries
             .iter()
             .enumerate()
@@ -1892,6 +1683,17 @@ impl AcpThread {
                     None
                 }
             })
+    }
+
+    pub fn tool_call_for_subagent(&self, session_id: &acp::SessionId) -> Option<&ToolCall> {
+        self.entries.iter().find_map(|entry| match entry {
+            AgentThreadEntry::ToolCall(tool_call)
+                if tool_call.subagent_session_id.as_ref() == Some(session_id) =>
+            {
+                Some(tool_call)
+            }
+            _ => None,
+        })
     }
 
     pub fn resolve_locations(&mut self, id: acp::ToolCallId, cx: &mut Context<Self>) {
@@ -1955,47 +1757,34 @@ impl AcpThread {
         &mut self,
         tool_call: acp::ToolCallUpdate,
         options: PermissionOptions,
-        respect_always_allow_setting: bool,
         cx: &mut Context<Self>,
-    ) -> Result<BoxFuture<'static, acp::RequestPermissionOutcome>> {
+    ) -> Result<Task<acp::RequestPermissionOutcome>> {
         let (tx, rx) = oneshot::channel();
-
-        let always_allow_tool_actions = self
-            .always_allow_tool_actions_override
-            .unwrap_or_else(|| AgentSettings::get_global(cx).always_allow_tool_actions);
-        if respect_always_allow_setting && always_allow_tool_actions {
-            // Don't use AllowAlways, because then if you were to turn off always_allow_tool_actions,
-            // some tools would (incorrectly) continue to auto-accept.
-            if let Some(allow_once_option) = options.allow_once_option_id() {
-                self.upsert_tool_call_inner(tool_call, ToolCallStatus::Pending, cx)?;
-                return Ok(async {
-                    acp::RequestPermissionOutcome::Selected(acp::SelectedPermissionOutcome::new(
-                        allow_once_option,
-                    ))
-                }
-                .boxed());
-            }
-        }
 
         let status = ToolCallStatus::WaitingForConfirmation {
             options,
             respond_tx: tx,
         };
 
+        let tool_call_id = tool_call.tool_call_id.clone();
         self.upsert_tool_call_inner(tool_call, status, cx)?;
-        cx.emit(AcpThreadEvent::ToolAuthorizationRequired);
+        cx.emit(AcpThreadEvent::ToolAuthorizationRequested(
+            tool_call_id.clone(),
+        ));
 
-        let fut = async {
-            match rx.await {
+        Ok(cx.spawn(async move |this, cx| {
+            let outcome = match rx.await {
                 Ok(option) => acp::RequestPermissionOutcome::Selected(
                     acp::SelectedPermissionOutcome::new(option),
                 ),
                 Err(oneshot::Canceled) => acp::RequestPermissionOutcome::Cancelled,
-            }
-        }
-        .boxed();
-
-        Ok(fut)
+            };
+            this.update(cx, |_this, cx| {
+                cx.emit(AcpThreadEvent::ToolAuthorizationReceived(tool_call_id))
+            })
+            .ok();
+            outcome
+        }))
     }
 
     pub fn authorize_tool_call(
@@ -2030,82 +1819,8 @@ impl AcpThread {
         cx.emit(AcpThreadEvent::EntryUpdated(ix));
     }
 
-    pub fn first_tool_awaiting_confirmation(&self) -> Option<&ToolCall> {
-        let mut first_tool_call = None;
-
-        for entry in self.entries.iter().rev() {
-            match &entry {
-                AgentThreadEntry::ToolCall(call) => {
-                    if let ToolCallStatus::WaitingForConfirmation { .. } = call.status {
-                        first_tool_call = Some(call);
-                    } else {
-                        continue;
-                    }
-                }
-                AgentThreadEntry::UserMessage(_) | AgentThreadEntry::AssistantMessage(_) => {
-                    // Reached the beginning of the turn.
-                    // If we had pending permission requests in the previous turn, they have been cancelled.
-                    break;
-                }
-            }
-        }
-
-        first_tool_call
-    }
-
     pub fn plan(&self) -> &Plan {
         &self.plan
-    }
-
-    pub fn set_plan_from_propose_plan(&mut self, plan: ProposePlanContent, cx: &mut Context<Self>) {
-        let mut entries = Vec::with_capacity(plan.proposed_modules.len());
-        for (index, module) in plan.proposed_modules.into_iter().enumerate() {
-            let status = if index == 0 {
-                acp::PlanEntryStatus::InProgress
-            } else {
-                acp::PlanEntryStatus::Pending
-            };
-            let text = if module.description.trim().is_empty() {
-                format!("**{}**", module.name)
-            } else {
-                format!("**{}**\n\n{}", module.name, module.description)
-            };
-            entries.push(PlanEntry {
-                content: cx.new(|cx| Markdown::new(text.into(), None, None, cx)),
-                priority: acp::PlanEntryPriority::Medium,
-                status,
-            });
-        }
-        self.plan.entries = entries;
-        cx.notify();
-    }
-
-    pub fn set_plan_entry_in_progress(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index >= self.plan.entries.len() {
-            return;
-        }
-        for (ix, entry) in self.plan.entries.iter_mut().enumerate() {
-            if ix == index {
-                entry.status = acp::PlanEntryStatus::InProgress;
-            } else if matches!(entry.status, acp::PlanEntryStatus::InProgress) {
-                entry.status = acp::PlanEntryStatus::Pending;
-            }
-        }
-        cx.notify();
-    }
-
-    pub fn complete_plan_entry_and_advance(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index >= self.plan.entries.len() {
-            return;
-        }
-        self.plan.entries[index].status = acp::PlanEntryStatus::Completed;
-        for entry in self.plan.entries.iter_mut().skip(index + 1) {
-            if matches!(entry.status, acp::PlanEntryStatus::Pending) {
-                entry.status = acp::PlanEntryStatus::InProgress;
-                break;
-            }
-        }
-        cx.notify();
     }
 
     pub fn update_plan(&mut self, request: acp::Plan, cx: &mut Context<Self>) {
@@ -2145,7 +1860,7 @@ impl AcpThread {
         &mut self,
         message: &str,
         cx: &mut Context<Self>,
-    ) -> BoxFuture<'static, Result<()>> {
+    ) -> BoxFuture<'static, Result<Option<acp::PromptResponse>>> {
         self.send(vec![message.into()], cx)
     }
 
@@ -2153,7 +1868,7 @@ impl AcpThread {
         &mut self,
         message: Vec<acp::ContentBlock>,
         cx: &mut Context<Self>,
-    ) -> BoxFuture<'static, Result<()>> {
+    ) -> BoxFuture<'static, Result<Option<acp::PromptResponse>>> {
         let block = ContentBlock::new_combined(
             message.clone(),
             self.project.read(cx).languages().clone(),
@@ -2206,7 +1921,10 @@ impl AcpThread {
         self.connection.retry(&self.session_id, cx).is_some()
     }
 
-    pub fn retry(&mut self, cx: &mut Context<Self>) -> BoxFuture<'static, Result<()>> {
+    pub fn retry(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> BoxFuture<'static, Result<Option<acp::PromptResponse>>> {
         self.run_turn(cx, async move |this, cx| {
             this.update(cx, |this, cx| {
                 this.connection
@@ -2222,16 +1940,22 @@ impl AcpThread {
         &mut self,
         cx: &mut Context<Self>,
         f: impl 'static + AsyncFnOnce(WeakEntity<Self>, &mut AsyncApp) -> Result<acp::PromptResponse>,
-    ) -> BoxFuture<'static, Result<()>> {
+    ) -> BoxFuture<'static, Result<Option<acp::PromptResponse>>> {
         self.clear_completed_plan_entries(cx);
+        self.had_error = false;
 
         let (tx, rx) = oneshot::channel();
         let cancel_task = self.cancel(cx);
 
-        self.send_task = Some(cx.spawn(async move |this, cx| {
-            cancel_task.await;
-            tx.send(f(this, cx).await).ok();
-        }));
+        self.turn_id += 1;
+        let turn_id = self.turn_id;
+        self.running_turn = Some(RunningTurn {
+            id: turn_id,
+            send_task: cx.spawn(async move |this, cx| {
+                cancel_task.await;
+                tx.send(f(this, cx).await).ok();
+            }),
+        });
 
         cx.spawn(async move |this, cx| {
             let response = rx.await;
@@ -2242,36 +1966,40 @@ impl AcpThread {
             this.update(cx, |this, cx| {
                 this.project
                     .update(cx, |project, cx| project.set_agent_location(None, cx));
-                match response {
-                    Ok(Err(e)) => {
-                        this.send_task.take();
-                        cx.emit(AcpThreadEvent::Error);
-                        Err(e)
-                    }
-                    result => {
-                        let canceled = matches!(
-                            result,
-                            Ok(Ok(acp::PromptResponse {
-                                stop_reason: acp::StopReason::Cancelled,
-                                ..
-                            }))
-                        );
+                let Ok(response) = response else {
+                    // tx dropped, just return
+                    return Ok(None);
+                };
 
-                        // We only take the task if the current prompt wasn't canceled.
-                        //
-                        // This prompt may have been canceled because another one was sent
-                        // while it was still generating. In these cases, dropping `send_task`
-                        // would cause the next generation to be canceled.
-                        if !canceled {
-                            this.send_task.take();
+                let is_same_turn = this
+                    .running_turn
+                    .as_ref()
+                    .is_some_and(|turn| turn_id == turn.id);
+
+                // If the user submitted a follow up message, running_turn might
+                // already point to a different turn. Therefore we only want to
+                // take the task if it's the same turn.
+                if is_same_turn {
+                    this.running_turn.take();
+                }
+
+                match response {
+                    Ok(r) => {
+                        if r.stop_reason == acp::StopReason::MaxTokens {
+                            this.had_error = true;
+                            cx.emit(AcpThreadEvent::Error);
+                            log::error!("Max tokens reached. Usage: {:?}", this.token_usage);
+                            return Err(anyhow!("Max tokens reached"));
+                        }
+
+                        let canceled = matches!(r.stop_reason, acp::StopReason::Cancelled);
+                        if canceled {
+                            this.mark_pending_tools_as_canceled();
                         }
 
                         // Handle refusal - distinguish between user prompt and tool call refusals
-                        if let Ok(Ok(acp::PromptResponse {
-                            stop_reason: acp::StopReason::Refusal,
-                            ..
-                        })) = result
-                        {
+                        if let acp::StopReason::Refusal = r.stop_reason {
+                            this.had_error = true;
                             if let Some((user_msg_ix, _)) = this.last_user_message() {
                                 // Check if there's a completed tool call with results after the last user message
                                 // This indicates the refusal is in response to tool output, not the user's prompt
@@ -2306,7 +2034,13 @@ impl AcpThread {
                         }
 
                         cx.emit(AcpThreadEvent::Stopped);
-                        Ok(())
+                        Ok(Some(r))
+                    }
+                    Err(e) => {
+                        this.had_error = true;
+                        cx.emit(AcpThreadEvent::Error);
+                        log::error!("Error in run turn: {:?}", e);
+                        Err(e)
                     }
                 }
             })?
@@ -2315,10 +2049,18 @@ impl AcpThread {
     }
 
     pub fn cancel(&mut self, cx: &mut Context<Self>) -> Task<()> {
-        let Some(send_task) = self.send_task.take() else {
+        let Some(turn) = self.running_turn.take() else {
             return Task::ready(());
         };
+        self.connection.cancel(&self.session_id, cx);
 
+        self.mark_pending_tools_as_canceled();
+
+        // Wait for the send task to complete
+        cx.background_spawn(turn.send_task)
+    }
+
+    fn mark_pending_tools_as_canceled(&mut self) {
         for entry in self.entries.iter_mut() {
             if let AgentThreadEntry::ToolCall(call) = entry {
                 let cancel = matches!(
@@ -2333,11 +2075,6 @@ impl AcpThread {
                 }
             }
         }
-
-        self.connection.cancel(&self.session_id, cx);
-
-        // Wait for the send task to complete
-        cx.foreground_executor().spawn(send_task)
     }
 
     /// Restores the git working tree to the state at the given checkpoint (if one exists)
@@ -2593,11 +2330,7 @@ impl AcpThread {
                     text_diff(old_text.as_str(), &content)
                         .into_iter()
                         .map(|(range, replacement)| {
-                            (
-                                snapshot.anchor_after(range.start)
-                                    ..snapshot.anchor_before(range.end),
-                                replacement,
-                            )
+                            (snapshot.anchor_range_around(range), replacement)
                         })
                         .collect::<Vec<_>>()
                 })
@@ -2900,7 +2633,7 @@ mod tests {
         let project = Project::test(fs, [], cx).await;
         let connection = Rc::new(FakeAgentConnection::new());
         let thread = cx
-            .update(|cx| connection.new_thread(project, std::path::Path::new(path!("/test")), cx))
+            .update(|cx| connection.new_session(project, std::path::Path::new(path!("/test")), cx))
             .await
             .unwrap();
 
@@ -2964,7 +2697,7 @@ mod tests {
         let project = Project::test(fs, [], cx).await;
         let connection = Rc::new(FakeAgentConnection::new());
         let thread = cx
-            .update(|cx| connection.new_thread(project, std::path::Path::new(path!("/test")), cx))
+            .update(|cx| connection.new_session(project, std::path::Path::new(path!("/test")), cx))
             .await
             .unwrap();
 
@@ -3052,7 +2785,7 @@ mod tests {
         let project = Project::test(fs, [], cx).await;
         let connection = Rc::new(FakeAgentConnection::new());
         let thread = cx
-            .update(|cx| connection.new_thread(project.clone(), Path::new(path!("/test")), cx))
+            .update(|cx| connection.new_session(project.clone(), Path::new(path!("/test")), cx))
             .await
             .unwrap();
 
@@ -3163,7 +2896,7 @@ mod tests {
         let project = Project::test(fs, [], cx).await;
         let connection = Rc::new(FakeAgentConnection::new());
         let thread = cx
-            .update(|cx| connection.new_thread(project, Path::new(path!("/test")), cx))
+            .update(|cx| connection.new_session(project, Path::new(path!("/test")), cx))
             .await
             .unwrap();
 
@@ -3257,7 +2990,7 @@ mod tests {
         ));
 
         let thread = cx
-            .update(|cx| connection.new_thread(project, Path::new(path!("/test")), cx))
+            .update(|cx| connection.new_session(project, Path::new(path!("/test")), cx))
             .await
             .unwrap();
 
@@ -3338,7 +3071,7 @@ mod tests {
             .unwrap();
 
         let thread = cx
-            .update(|cx| connection.new_thread(project, Path::new(path!("/tmp")), cx))
+            .update(|cx| connection.new_session(project, Path::new(path!("/tmp")), cx))
             .await
             .unwrap();
 
@@ -3379,7 +3112,7 @@ mod tests {
         let connection = Rc::new(FakeAgentConnection::new());
 
         let thread = cx
-            .update(|cx| connection.new_thread(project, Path::new(path!("/tmp")), cx))
+            .update(|cx| connection.new_session(project, Path::new(path!("/tmp")), cx))
             .await
             .unwrap();
 
@@ -3454,7 +3187,7 @@ mod tests {
         let connection = Rc::new(FakeAgentConnection::new());
 
         let thread = cx
-            .update(|cx| connection.new_thread(project, Path::new(path!("/tmp")), cx))
+            .update(|cx| connection.new_session(project, Path::new(path!("/tmp")), cx))
             .await
             .unwrap();
 
@@ -3528,7 +3261,7 @@ mod tests {
         let connection = Rc::new(FakeAgentConnection::new());
 
         let thread = cx
-            .update(|cx| connection.new_thread(project, Path::new(path!("/tmp")), cx))
+            .update(|cx| connection.new_session(project, Path::new(path!("/tmp")), cx))
             .await
             .unwrap();
 
@@ -3576,7 +3309,7 @@ mod tests {
         }));
 
         let thread = cx
-            .update(|cx| connection.new_thread(project, Path::new(path!("/test")), cx))
+            .update(|cx| connection.new_session(project, Path::new(path!("/test")), cx))
             .await
             .unwrap();
 
@@ -3667,7 +3400,7 @@ mod tests {
         }));
 
         let thread = cx
-            .update(|cx| connection.new_thread(project, Path::new(path!("/test")), cx))
+            .update(|cx| connection.new_session(project, Path::new(path!("/test")), cx))
             .await
             .unwrap();
 
@@ -3726,7 +3459,7 @@ mod tests {
             }
         }));
         let thread = cx
-            .update(|cx| connection.new_thread(project, Path::new(path!("/test")), cx))
+            .update(|cx| connection.new_session(project, Path::new(path!("/test")), cx))
             .await
             .unwrap();
 
@@ -3899,7 +3632,7 @@ mod tests {
         }));
 
         let thread = cx
-            .update(|cx| connection.new_thread(project, Path::new(path!("/test")), cx))
+            .update(|cx| connection.new_session(project, Path::new(path!("/test")), cx))
             .await
             .unwrap();
 
@@ -3975,7 +3708,7 @@ mod tests {
         }));
 
         let thread = cx
-            .update(|cx| connection.new_thread(project, Path::new(path!("/test")), cx))
+            .update(|cx| connection.new_session(project, Path::new(path!("/test")), cx))
             .await
             .unwrap();
 
@@ -4048,7 +3781,7 @@ mod tests {
             }
         }));
         let thread = cx
-            .update(|cx| connection.new_thread(project, Path::new(path!("/test")), cx))
+            .update(|cx| connection.new_session(project, Path::new(path!("/test")), cx))
             .await
             .unwrap();
 
@@ -4175,7 +3908,7 @@ mod tests {
             &self.auth_methods
         }
 
-        fn new_thread(
+        fn new_session(
             self: Rc<Self>,
             project: Entity<Project>,
             _cwd: &Path,
@@ -4191,6 +3924,7 @@ mod tests {
             let action_log = cx.new(|_| ActionLog::new(project.clone()));
             let thread = cx.new(|cx| {
                 AcpThread::new(
+                    None,
                     "Test",
                     self.clone(),
                     project,
@@ -4234,18 +3968,7 @@ mod tests {
             }
         }
 
-        fn cancel(&self, session_id: &acp::SessionId, cx: &mut App) {
-            let sessions = self.sessions.lock();
-            let thread = sessions.get(session_id).unwrap().clone();
-
-            cx.spawn(async move |cx| {
-                thread
-                    .update(cx, |thread, cx| thread.cancel(cx))
-                    .unwrap()
-                    .await
-            })
-            .detach();
-        }
+        fn cancel(&self, _session_id: &acp::SessionId, _cx: &mut App) {}
 
         fn truncate(
             &self,
@@ -4280,7 +4003,7 @@ mod tests {
         let project = Project::test(fs, [], cx).await;
         let connection = Rc::new(FakeAgentConnection::new());
         let thread = cx
-            .update(|cx| connection.new_thread(project, Path::new(path!("/test")), cx))
+            .update(|cx| connection.new_session(project, Path::new(path!("/test")), cx))
             .await
             .unwrap();
 
@@ -4346,7 +4069,7 @@ mod tests {
         let project = Project::test(fs, [], cx).await;
         let connection = Rc::new(FakeAgentConnection::new());
         let thread = cx
-            .update(|cx| connection.new_thread(project, Path::new(path!("/test")), cx))
+            .update(|cx| connection.new_session(project, Path::new(path!("/test")), cx))
             .await
             .unwrap();
 
@@ -4575,7 +4298,7 @@ mod tests {
 
         // Verify that no send_task is in progress after restore
         // (cancel() clears the send_task)
-        let has_send_task_after = thread.read_with(cx, |thread, _| thread.send_task.is_some());
+        let has_send_task_after = thread.read_with(cx, |thread, _| thread.running_turn.is_some());
         assert!(
             !has_send_task_after,
             "Should not have a send_task after restore (cancel should have cleared it)"
@@ -4659,7 +4382,7 @@ mod tests {
         ));
 
         let thread = cx
-            .update(|cx| connection.new_thread(project, Path::new(path!("/test")), cx))
+            .update(|cx| connection.new_session(project, Path::new(path!("/test")), cx))
             .await
             .unwrap();
 
@@ -4695,5 +4418,162 @@ mod tests {
             "send should succeed even when new message added during update_last_checkpoint: {:?}",
             result.err()
         );
+    }
+
+    /// Tests that when a follow-up message is sent during generation,
+    /// the first turn completing does NOT clear `running_turn` because
+    /// it now belongs to the second turn.
+    #[gpui::test]
+    async fn test_follow_up_message_during_generation_does_not_clear_turn(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+
+        // First handler waits for this signal before completing
+        let (first_complete_tx, first_complete_rx) = futures::channel::oneshot::channel::<()>();
+        let first_complete_rx = RefCell::new(Some(first_complete_rx));
+
+        let connection = Rc::new(FakeAgentConnection::new().on_user_message({
+            move |params, _thread, _cx| {
+                let first_complete_rx = first_complete_rx.borrow_mut().take();
+                let is_first = params
+                    .prompt
+                    .iter()
+                    .any(|c| matches!(c, acp::ContentBlock::Text(t) if t.text.contains("first")));
+
+                async move {
+                    if is_first {
+                        // First handler waits until signaled
+                        if let Some(rx) = first_complete_rx {
+                            rx.await.ok();
+                        }
+                    }
+                    Ok(acp::PromptResponse::new(acp::StopReason::EndTurn))
+                }
+                .boxed_local()
+            }
+        }));
+
+        let thread = cx
+            .update(|cx| connection.new_session(project, Path::new(path!("/test")), cx))
+            .await
+            .unwrap();
+
+        // Send first message (turn_id=1) - handler will block
+        let first_request = thread.update(cx, |thread, cx| thread.send_raw("first", cx));
+        assert_eq!(thread.read_with(cx, |t, _| t.turn_id), 1);
+
+        // Send second message (turn_id=2) while first is still blocked
+        // This calls cancel() which takes turn 1's running_turn and sets turn 2's
+        let second_request = thread.update(cx, |thread, cx| thread.send_raw("second", cx));
+        assert_eq!(thread.read_with(cx, |t, _| t.turn_id), 2);
+
+        let running_turn_after_second_send =
+            thread.read_with(cx, |thread, _| thread.running_turn.as_ref().map(|t| t.id));
+        assert_eq!(
+            running_turn_after_second_send,
+            Some(2),
+            "running_turn should be set to turn 2 after sending second message"
+        );
+
+        // Now signal first handler to complete
+        first_complete_tx.send(()).ok();
+
+        // First request completes - should NOT clear running_turn
+        // because running_turn now belongs to turn 2
+        first_request.await.unwrap();
+
+        let running_turn_after_first =
+            thread.read_with(cx, |thread, _| thread.running_turn.as_ref().map(|t| t.id));
+        assert_eq!(
+            running_turn_after_first,
+            Some(2),
+            "first turn completing should not clear running_turn (belongs to turn 2)"
+        );
+
+        // Second request completes - SHOULD clear running_turn
+        second_request.await.unwrap();
+
+        let running_turn_after_second =
+            thread.read_with(cx, |thread, _| thread.running_turn.is_some());
+        assert!(
+            !running_turn_after_second,
+            "second turn completing should clear running_turn"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_send_returns_cancelled_response_and_marks_tools_as_cancelled(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+
+        let connection = Rc::new(FakeAgentConnection::new().on_user_message(
+            move |_params, thread, mut cx| {
+                async move {
+                    thread
+                        .update(&mut cx, |thread, cx| {
+                            thread.handle_session_update(
+                                acp::SessionUpdate::ToolCall(
+                                    acp::ToolCall::new(
+                                        acp::ToolCallId::new("test-tool"),
+                                        "Test Tool",
+                                    )
+                                    .kind(acp::ToolKind::Fetch)
+                                    .status(acp::ToolCallStatus::InProgress),
+                                ),
+                                cx,
+                            )
+                        })
+                        .unwrap()
+                        .unwrap();
+
+                    Ok(acp::PromptResponse::new(acp::StopReason::Cancelled))
+                }
+                .boxed_local()
+            },
+        ));
+
+        let thread = cx
+            .update(|cx| connection.new_session(project, Path::new(path!("/test")), cx))
+            .await
+            .unwrap();
+
+        let response = thread
+            .update(cx, |thread, cx| thread.send_raw("test message", cx))
+            .await;
+
+        let response = response
+            .expect("send should succeed")
+            .expect("should have response");
+        assert_eq!(
+            response.stop_reason,
+            acp::StopReason::Cancelled,
+            "response should have Cancelled stop_reason"
+        );
+
+        thread.read_with(cx, |thread, _| {
+            let tool_entry = thread
+                .entries
+                .iter()
+                .find_map(|e| {
+                    if let AgentThreadEntry::ToolCall(call) = e {
+                        Some(call)
+                    } else {
+                        None
+                    }
+                })
+                .expect("should have tool call entry");
+
+            assert!(
+                matches!(tool_entry.status, ToolCallStatus::Canceled),
+                "tool should be marked as Canceled when response is Cancelled, got {:?}",
+                tool_entry.status
+            );
+        });
     }
 }

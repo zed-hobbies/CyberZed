@@ -34,6 +34,7 @@ pub fn init(cx: &mut App) {}
 pub struct LocalHistoryView {
     project_path: ProjectPath,
     abs_path: PathBuf,
+    history_key_path: PathBuf,
     worktree_root: PathBuf,
     entries: Vec<LocalHistoryEntry>,
     workspace: WeakEntity<Workspace>,
@@ -56,8 +57,9 @@ impl LocalHistoryView {
         let Some(store) = cx.try_global::<LocalHistoryStore>() else {
             return;
         };
+        let history_key_path = local_history_key_path(&worktree_root, &project_path);
         let initial_entries_task =
-            store.list_entries(abs_path.clone(), &worktree_root, 0, PAGE_SIZE, cx);
+            store.list_entries(history_key_path.clone(), &worktree_root, 0, PAGE_SIZE, cx);
 
         window
             .spawn(cx, async move |cx| {
@@ -69,6 +71,7 @@ impl LocalHistoryView {
                             LocalHistoryView::new(
                                 project_path,
                                 abs_path,
+                                history_key_path,
                                 worktree_root,
                                 entries,
                                 workspace.weak_handle(),
@@ -88,6 +91,7 @@ impl LocalHistoryView {
     fn new(
         project_path: ProjectPath,
         abs_path: PathBuf,
+        history_key_path: PathBuf,
         worktree_root: PathBuf,
         entries: Vec<LocalHistoryEntry>,
         workspace: WeakEntity<Workspace>,
@@ -99,6 +103,7 @@ impl LocalHistoryView {
         Self {
             project_path,
             abs_path,
+            history_key_path,
             worktree_root,
             entries,
             workspace,
@@ -118,7 +123,7 @@ impl LocalHistoryView {
         cx.notify();
 
         let offset = self.entries.len() as i64;
-        let abs_path = self.abs_path.clone();
+        let history_key_path = self.history_key_path.clone();
         let worktree_root = self.worktree_root.clone();
         let store = cx.try_global::<LocalHistoryStore>();
         let Some(store) = store else {
@@ -128,7 +133,7 @@ impl LocalHistoryView {
             return;
         };
 
-        let task = store.list_entries(abs_path, &worktree_root, offset, PAGE_SIZE, cx);
+        let task = store.list_entries(history_key_path, &worktree_root, offset, PAGE_SIZE, cx);
         let this = cx.weak_entity();
         window
             .spawn(cx, async move |cx| {
@@ -213,6 +218,14 @@ impl LocalHistoryView {
     }
 }
 
+fn local_history_key_path(worktree_root: &PathBuf, project_path: &ProjectPath) -> PathBuf {
+    let root_name = worktree_root
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "worktree".to_string());
+    PathBuf::from(root_name).join(project_path.path.as_std_path())
+}
+
 impl EventEmitter<ItemEvent> for LocalHistoryView {}
 
 impl Focusable for LocalHistoryView {
@@ -240,7 +253,7 @@ impl Item for LocalHistoryView {
         Some(self.abs_path.to_string_lossy().to_string().into())
     }
 
-    fn to_item_events(event: &Self::Event, mut f: impl FnMut(ItemEvent)) {
+    fn to_item_events(event: &Self::Event, f: &mut dyn FnMut(ItemEvent)) {
         f(*event)
     }
 
@@ -531,7 +544,7 @@ impl Item for LocalHistoryDiffView {
         Some(self.path.clone())
     }
 
-    fn to_item_events(event: &EditorEvent, f: impl FnMut(ItemEvent)) {
+    fn to_item_events(event: &EditorEvent, f: &mut dyn FnMut(ItemEvent)) {
         Editor::to_item_events(event, f)
     }
 
