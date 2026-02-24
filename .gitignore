@@ -53,3 +53,11 @@ crates/docs_preprocessor/actions.json
 # Local documentation audit files
 /december-2025-releases.md
 /docs/december-2025-documentation-gaps.md
+
+# Local Windows build/download artifacts
+/AGS_SDK-*/
+/AGS_SDK_v*.zip
+/Microsoft.Windows.Console.ConPTY.*.nupkg
+/conpty/
+/script/README-bundle-windows.md
+/test_write.txt
