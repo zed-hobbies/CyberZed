@@ -366,6 +366,245 @@ impl AcpServerView {
         }
         cx.notify();
     }
+
+    fn session_cwd_for(
+        project: &Entity<Project>,
+        resume_thread: Option<&AgentSessionInfo>,
+        cx: &App,
+    ) -> Arc<std::path::Path> {
+        let mut worktrees = project.read(cx).visible_worktrees(cx).collect::<Vec<_>>();
+        // Pick the first non-single-file worktree for the root directory if there are any,
+        // and otherwise the parent of a single-file worktree, falling back to $HOME if there are no visible worktrees.
+        worktrees.sort_by(|l, r| {
+            l.read(cx)
+                .is_single_file()
+                .cmp(&r.read(cx).is_single_file())
+        });
+        let worktree_roots: Vec<Arc<std::path::Path>> = worktrees
+            .iter()
+            .filter_map(|worktree| {
+                let worktree = worktree.read(cx);
+                if worktree.is_single_file() {
+                    Some(worktree.abs_path().parent()?.into())
+                } else {
+                    Some(worktree.abs_path())
+                }
+            })
+            .collect();
+        let root_dir = worktree_roots.first().cloned();
+        resume_thread
+            .and_then(|resume| {
+                resume
+                    .cwd
+                    .as_ref()
+                    .and_then(|cwd| util::paths::normalize_lexically(cwd).ok())
+                    .filter(|cwd| {
+                        worktree_roots
+                            .iter()
+                            .any(|root| cwd.starts_with(root.as_ref()))
+                    })
+                    .map(|path| path.into())
+            })
+            .or_else(|| root_dir.clone())
+            .unwrap_or_else(|| paths::home_dir().as_path().into())
+    }
+
+    pub fn open_session(&mut self, resume_thread: AgentSessionInfo, window: &mut Window, cx: &mut Context<Self>) {
+        let session_id = resume_thread.session_id.clone();
+
+        if let Some(connected) = self.as_connected_mut() {
+            if connected.threads.contains_key(&session_id) {
+                connected.active_id = Some(session_id);
+                if let Some(view) = self.active_thread() {
+                    view.focus_handle(cx).focus(window, cx);
+                }
+                cx.notify();
+                return;
+            }
+        } else {
+            return;
+        }
+
+        let connection = self
+            .as_connected()
+            .map(|connected| connected.connection.clone());
+        let Some(connection) = connection else {
+            return;
+        };
+        let project = self.project.clone();
+        let agent_name = self.agent.name();
+        let this = cx.entity().downgrade();
+
+        let session_cwd = Self::session_cwd_for(&project, Some(&resume_thread), cx);
+        let load_task = if connection.supports_load_session() {
+            connection.clone().load_session(
+                resume_thread.clone(),
+                project.clone(),
+                session_cwd.as_ref(),
+                cx,
+            )
+        } else if connection.supports_resume_session() {
+            connection.clone().resume_session(
+                resume_thread.clone(),
+                project.clone(),
+                session_cwd.as_ref(),
+                cx,
+            )
+        } else {
+            return;
+        };
+
+        cx.spawn_in(window, async move |server_view, cx| {
+            let result = match load_task.await {
+                Ok(thread) => Ok(thread),
+                Err(e) => match e.downcast::<acp_thread::AuthRequired>() {
+                    Ok(err) => {
+                        cx.update(|window, cx| {
+                            Self::handle_auth_required(
+                                this,
+                                err,
+                                agent_name,
+                                connection,
+                                window,
+                                cx,
+                            )
+                        })?;
+                        return Ok::<(), anyhow::Error>(());
+                    }
+                    Err(err) => Err(err),
+                },
+            };
+
+            match result {
+                Ok(thread) => {
+                    server_view.update_in(cx, |this, window, cx| {
+                        let conversation = this
+                            .as_connected()
+                            .map(|connected| connected.conversation.clone());
+                        let Some(conversation) = conversation else {
+                            return;
+                        };
+                        conversation.update(cx, |conversation, cx| {
+                            conversation.register_thread(thread.clone(), cx);
+                        });
+
+                        let view = this.new_thread_view(
+                            None,
+                            thread,
+                            conversation.clone(),
+                            false,
+                            Some(resume_thread.clone()),
+                            None,
+                            window,
+                            cx,
+                        );
+                        let Some(connected) = this.as_connected_mut() else {
+                            return;
+                        };
+                        connected.threads.insert(session_id.clone(), view);
+                        connected.active_id = Some(session_id.clone());
+                        if let Some(view) = this.active_thread() {
+                            view.focus_handle(cx).focus(window, cx);
+                        }
+                        cx.notify();
+                    })?;
+                }
+                Err(err) => server_view.update_in(cx, |this, window, cx| {
+                    if let Some(active) = this.active_thread() {
+                        active.update(cx, |active, cx| active.handle_any_thread_error(err, cx));
+                    } else {
+                        this.handle_load_error(err, window, cx);
+                    }
+                    cx.notify();
+                })?,
+            }
+
+            Ok::<(), anyhow::Error>(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    pub fn new_session(
+        &mut self,
+        initial_content: Option<AgentInitialContent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(connected) = self.as_connected() else {
+            return;
+        };
+
+        let connection = connected.connection.clone();
+        let project = self.project.clone();
+        let agent_name = self.agent.name();
+        let this = cx.entity().downgrade();
+
+        let session_cwd = Self::session_cwd_for(&project, None, cx);
+        let task = connection.clone().new_session(project.clone(), session_cwd.as_ref(), cx);
+
+        cx.spawn_in(window, async move |server_view, cx| {
+            let result = match task.await {
+                Ok(thread) => Ok(thread),
+                Err(e) => match e.downcast::<acp_thread::AuthRequired>() {
+                    Ok(err) => {
+                        cx.update(|window, cx| {
+                            Self::handle_auth_required(this, err, agent_name, connection, window, cx)
+                        })?;
+                        return Ok::<(), anyhow::Error>(());
+                    }
+                    Err(err) => Err(err),
+                },
+            };
+
+            match result {
+                Ok(thread) => {
+                    server_view.update_in(cx, |this, window, cx| {
+                        let conversation = this
+                            .as_connected()
+                            .map(|connected| connected.conversation.clone());
+                        let Some(conversation) = conversation else {
+                            return;
+                        };
+                        conversation.update(cx, |conversation, cx| {
+                            conversation.register_thread(thread.clone(), cx);
+                        });
+
+                        let view = this.new_thread_view(
+                            None,
+                            thread,
+                            conversation.clone(),
+                            false,
+                            None,
+                            initial_content,
+                            window,
+                            cx,
+                        );
+                        let id = view.read(cx).thread.read(cx).session_id().clone();
+                        let Some(connected) = this.as_connected_mut() else {
+                            return;
+                        };
+                        connected.threads.insert(id.clone(), view);
+                        connected.active_id = Some(id);
+                        if let Some(view) = this.active_thread() {
+                            view.focus_handle(cx).focus(window, cx);
+                        }
+                        cx.notify();
+                    })?;
+                }
+                Err(err) => server_view.update_in(cx, |this, window, cx| {
+                    if let Some(active) = this.active_thread() {
+                        active.update(cx, |active, cx| active.handle_any_thread_error(err, cx));
+                    } else {
+                        this.handle_load_error(err, window, cx);
+                    }
+                    cx.notify();
+                })?,
+            }
+
+            Ok::<(), anyhow::Error>(())
+        })
+        .detach_and_log_err(cx);
+    }
 }
 
 enum ServerState {
