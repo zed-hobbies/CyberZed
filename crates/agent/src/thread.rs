@@ -1106,6 +1106,16 @@ impl Thread {
             tool_use.input.clone(),
         );
 
+        // Always restore the saved status/output so tool calls don't appear stuck
+        // as `Pending` after reloading a saved thread.
+        stream.update_tool_call_fields(
+            &tool_use.id,
+            acp::ToolCallUpdateFields::new()
+                .status(status)
+                .raw_output(output.clone()),
+            None,
+        );
+
         if let Some(output) = output.clone() {
             // For replay, we use a dummy cancellation receiver since the tool already completed
             let (_cancellation_tx, cancellation_rx) = watch::channel(false);
