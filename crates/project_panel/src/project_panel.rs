@@ -29,6 +29,7 @@ use gpui::{
     uniform_list,
 };
 use language::DiagnosticSeverity;
+use local_history_ui::LocalHistoryView;
 use menu::{Confirm, SelectFirst, SelectLast, SelectNext, SelectPrevious};
 use notifications::status_toast::{StatusToast, ToastIcon};
 use project::{
@@ -553,6 +554,70 @@ pub fn init(cx: &mut App) {
                         cx,
                     );
                 }
+            }
+        });
+
+        workspace.register_action(|workspace, _: &local_history::OpenLocalHistory, window, cx| {
+            let open_local_history_for_path =
+                |workspace: &mut Workspace,
+                 project_path: ProjectPath,
+                 window: &mut Window,
+                 cx: &mut Context<Workspace>| {
+                    let project = workspace.project();
+                    let Some(worktree) = project
+                        .read(cx)
+                        .worktree_for_id(project_path.worktree_id, cx)
+                    else {
+                        return;
+                    };
+
+                    let worktree_root = worktree.read(cx).abs_path().to_path_buf();
+                    let abs_path = worktree_root.join(project_path.path.as_std_path());
+
+                    LocalHistoryView::open(
+                        project_path,
+                        abs_path,
+                        worktree_root,
+                        workspace.weak_handle(),
+                        window,
+                        cx,
+                    );
+                };
+
+            // First try to get from project panel selection
+            if let Some(panel) = workspace.panel::<ProjectPanel>(cx) {
+                let maybe_project_path = panel.read(cx).selection.and_then(|selection| {
+                    let project = workspace.project().read(cx);
+                    let worktree = project.worktree_for_id(selection.worktree_id, cx)?;
+                    let entry = worktree.read(cx).entry_for_id(selection.entry_id)?;
+                    if entry.is_file() {
+                        Some(ProjectPath {
+                            worktree_id: selection.worktree_id,
+                            path: entry.path.clone(),
+                        })
+                    } else {
+                        None
+                    }
+                });
+
+                if let Some(project_path) = maybe_project_path {
+                    open_local_history_for_path(workspace, project_path, window, cx);
+                    return;
+                }
+            }
+
+            // Fallback: try to get from active editor
+            if let Some(active_item) = workspace.active_item(cx)
+                && let Some(editor) = active_item.downcast::<Editor>()
+                && let Some(buffer) = editor.read(cx).buffer().read(cx).as_singleton()
+                && let Some(file) = buffer.read(cx).file()
+                && file.is_local()
+            {
+                let project_path = ProjectPath {
+                    worktree_id: file.worktree_id(cx),
+                    path: file.path().clone(),
+                };
+                open_local_history_for_path(workspace, project_path, window, cx);
             }
         });
     })

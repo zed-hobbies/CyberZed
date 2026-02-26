@@ -1069,6 +1069,8 @@
         "name": "Cluster Mode",
         "enable_all_context_servers": true,
         "tools": {
+          "ask_clarification": true,
+          "propose_plan": true,
           "spawn_agent": true,
           "read_file": true,
           "find_path": true,

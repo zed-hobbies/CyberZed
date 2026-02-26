@@ -148,9 +148,20 @@ function CheckEnvironmentVariables {
 
 function PrepareForBundle {
     if (Test-Path "$innoDir") {
-        Remove-Item -Path "$innoDir" -Recurse -Force
+        try {
+            Remove-Item -Path "$innoDir" -Recurse -Force -ErrorAction Stop
+        }
+        catch {
+            $timestamp = Get-Date -Format "yyyyMMdd-HHmmss"
+            $fallbackInnoDir = Join-Path $innoRoot "$Architecture-$timestamp"
+            Write-Warning "Failed to remove existing staging directory: $innoDir"
+            Write-Warning "Reason: $($_.Exception.Message)"
+            Write-Warning "Falling back to a new staging directory: $fallbackInnoDir"
+            $script:innoDir = $fallbackInnoDir
+        }
     }
-    New-Item -Path "$innoDir" -ItemType Directory -Force
+
+    New-Item -Path "$innoDir" -ItemType Directory -Force | Out-Null
     Copy-Item -Path "$env:ZED_WORKSPACE\crates\zed\resources\windows\*" -Destination "$innoDir" -Recurse -Force
     New-Item -Path "$innoDir\make_appx" -ItemType Directory -Force
     New-Item -Path "$innoDir\appx" -ItemType Directory -Force
@@ -275,19 +286,43 @@ function SignZedAndItsFriends {
 
 function DownloadAMDGpuServices {
     # If you update the AGS SDK version, please also update the version in `crates/gpui/src/platform/windows/directx_renderer.rs`
+    $agsVersion = "6.3.0"
+    $dllPath = ".\\AGS_SDK-$agsVersion\\ags_lib\\lib\\amd_ags_x64.dll"
+    if (Test-Path $dllPath) {
+        Write-Output "Using cached AMD GPU Services SDK at $dllPath"
+        return
+    }
+
     $url = "https://codeload.github.com/GPUOpen-LibrariesAndSDKs/AGS_SDK/zip/refs/tags/v6.3.0"
-    $zipPath = ".\AGS_SDK_v6.3.0.zip"
-    # Download the AGS SDK zip file
-    Invoke-WebRequest -Uri $url -OutFile $zipPath
-    # Extract the AGS SDK zip file
+    $zipPath = ".\\AGS_SDK_v6.3.0.zip"
+
+    if (-not (Test-Path $zipPath)) {
+        Write-Output "Downloading AMD GPU Services SDK..."
+        Invoke-WebRequest -Uri $url -OutFile $zipPath
+    }
+
+    Write-Output "Extracting AMD GPU Services SDK..."
     Expand-Archive -Path $zipPath -DestinationPath "." -Force
 }
 
 function DownloadConpty {
+    $conptyDll = ".\\conpty\\runtimes\\win-x64\\native\\conpty.dll"
+    $openConsole = ".\\conpty\\build\\native\\runtimes\\x64\\OpenConsole.exe"
+    if ((Test-Path $conptyDll) -and (Test-Path $openConsole)) {
+        Write-Output "Using cached ConPTY artifacts at .\\conpty"
+        return
+    }
+
     $url = "https://github.com/microsoft/terminal/releases/download/v1.23.13503.0/Microsoft.Windows.Console.ConPTY.1.23.251216003.nupkg"
-    $zipPath = ".\Microsoft.Windows.Console.ConPTY.1.23.251216003.nupkg"
-    Invoke-WebRequest -Uri $url -OutFile $zipPath
-    Expand-Archive -Path $zipPath -DestinationPath ".\conpty" -Force
+    $zipPath = ".\\Microsoft.Windows.Console.ConPTY.1.23.251216003.nupkg"
+
+    if (-not (Test-Path $zipPath)) {
+        Write-Output "Downloading ConPTY package..."
+        Invoke-WebRequest -Uri $url -OutFile $zipPath
+    }
+
+    Write-Output "Extracting ConPTY package..."
+    Expand-Archive -Path $zipPath -DestinationPath ".\\conpty" -Force
 }
 
 function CollectFiles {
@@ -298,16 +333,16 @@ function CollectFiles {
     Move-Item -Path "$innoDir\auto_update_helper.exe" -Destination "$innoDir\tools\auto_update_helper.exe" -Force
     if($Architecture -eq "aarch64") {
         New-Item -Type Directory -Path "$innoDir\arm64" -Force
-        Move-Item -Path ".\conpty\build\native\runtimes\arm64\OpenConsole.exe" -Destination "$innoDir\arm64\OpenConsole.exe" -Force
-        Move-Item -Path ".\conpty\runtimes\win-arm64\native\conpty.dll" -Destination "$innoDir\conpty.dll" -Force
+        Copy-Item -Path ".\conpty\build\native\runtimes\arm64\OpenConsole.exe" -Destination "$innoDir\arm64\OpenConsole.exe" -Force
+        Copy-Item -Path ".\conpty\runtimes\win-arm64\native\conpty.dll" -Destination "$innoDir\conpty.dll" -Force
     }
     else {
         New-Item -Type Directory -Path "$innoDir\x64" -Force
         New-Item -Type Directory -Path "$innoDir\arm64" -Force
-        Move-Item -Path ".\AGS_SDK-6.3.0\ags_lib\lib\amd_ags_x64.dll" -Destination "$innoDir\amd_ags_x64.dll" -Force
-        Move-Item -Path ".\conpty\build\native\runtimes\x64\OpenConsole.exe" -Destination "$innoDir\x64\OpenConsole.exe" -Force
-        Move-Item -Path ".\conpty\build\native\runtimes\arm64\OpenConsole.exe" -Destination "$innoDir\arm64\OpenConsole.exe" -Force
-        Move-Item -Path ".\conpty\runtimes\win-x64\native\conpty.dll" -Destination "$innoDir\conpty.dll" -Force
+        Copy-Item -Path ".\AGS_SDK-6.3.0\ags_lib\lib\amd_ags_x64.dll" -Destination "$innoDir\amd_ags_x64.dll" -Force
+        Copy-Item -Path ".\conpty\build\native\runtimes\x64\OpenConsole.exe" -Destination "$innoDir\x64\OpenConsole.exe" -Force
+        Copy-Item -Path ".\conpty\build\native\runtimes\arm64\OpenConsole.exe" -Destination "$innoDir\arm64\OpenConsole.exe" -Force
+        Copy-Item -Path ".\conpty\runtimes\win-x64\native\conpty.dll" -Destination "$innoDir\conpty.dll" -Force
     }
 }
 
@@ -458,7 +493,13 @@ if ($buildSuccess) {
     Write-Output "Build successful"
     if ($Install) {
         Write-Output "Installing Zed..."
-        Start-Process -FilePath "$env:ZED_WORKSPACE/target/ZedEditorUserSetup-x64-$env:RELEASE_VERSION.exe"
+        $installerPath = Join-Path $script:outputDir "Zed-$Architecture.exe"
+        if (Test-Path $installerPath) {
+            Start-Process -FilePath $installerPath
+        }
+        else {
+            Write-Warning "Installer not found at: $installerPath"
+        }
     }
     exit 0
 }

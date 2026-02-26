@@ -18,7 +18,6 @@ use git::{
 use gpui::{
     App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, SharedString, Window,
 };
-use local_history::OpenLocalHistory;
 use menu::{Cancel, Confirm};
 use project::git_store::Repository;
 use project_diff::ProjectDiff;
@@ -64,16 +63,6 @@ pub fn init(cx: &mut App) {
         git_panel::register(workspace);
         repository_selector::register(workspace);
         git_picker::register(workspace);
-
-        workspace.register_action(|workspace, _: &OpenLocalHistory, window, cx| {
-            workspace.open_panel::<git_panel::GitPanel>(window, cx);
-            let Some(panel) = workspace.panel::<git_panel::GitPanel>(cx) else {
-                return;
-            };
-            panel.update(cx, |panel, cx| {
-                panel.show_timeline(window, cx);
-            });
-        });
 
         let project = workspace.project().read(cx);
         if project.is_read_only(cx) {

@@ -45,6 +45,7 @@ worktree.workspace = true
 workspace.workspace = true
 language.workspace = true
 local_history.workspace = true
+local_history_ui.workspace = true
 zed_actions.workspace = true
 telemetry.workspace = true
 notifications.workspace = true

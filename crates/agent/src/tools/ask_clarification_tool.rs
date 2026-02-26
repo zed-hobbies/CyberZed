@@ -1,11 +1,10 @@
-use crate::{AgentTool, ToolCallEventStream};
-use anyhow::Result;
+use agent_client_protocol as acp;
 use gpui::{App, SharedString, Task};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-pub const ASK_CLARIFICATION_TOOL_NAME: &str = "ask_clarification";
+use crate::{AgentTool, ToolCallEventStream};
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct Question {
@@ -27,12 +26,10 @@ impl AgentTool for AskClarificationTool {
     type Input = AskClarificationInput;
     type Output = String;
 
-    fn name() -> &'static str {
-        ASK_CLARIFICATION_TOOL_NAME
-    }
+    const NAME: &'static str = "ask_clarification";
 
-    fn kind() -> agent_client_protocol::ToolKind {
-        agent_client_protocol::ToolKind::Other
+    fn kind() -> acp::ToolKind {
+        acp::ToolKind::Other
     }
 
     fn initial_title(
@@ -40,15 +37,53 @@ impl AgentTool for AskClarificationTool {
         _input: Result<Self::Input, serde_json::Value>,
         _cx: &mut App,
     ) -> SharedString {
-        "Asking Clarification".into()
+        "Clarification".into()
     }
 
     fn run(
         self: Arc<Self>,
-        _input: Self::Input,
-        _event_stream: ToolCallEventStream,
+        input: Self::Input,
+        event_stream: ToolCallEventStream,
         _cx: &mut App,
-    ) -> Task<Result<String>> {
-        Task::ready(Ok("Questions asked. Waiting for user response.".to_string()))
+    ) -> Task<Result<Self::Output, Self::Output>> {
+        if input.questions.is_empty() {
+            return Task::ready(Err("No clarification questions were provided.".to_string()));
+        }
+
+        let markdown = render_questions_markdown(&input.questions);
+        event_stream.update_fields(
+            acp::ToolCallUpdateFields::new().content(vec![acp::ToolCallContent::Content(
+                acp::Content::new(markdown),
+            )]),
+        );
+
+        Task::ready(Ok(
+            "Clarification requested. Waiting for the user to respond.".to_string(),
+        ))
     }
+}
+
+fn render_questions_markdown(questions: &[Question]) -> String {
+    fn escape_markdown_fence(text: &str) -> String {
+        text.replace("```", "`\u{200B}``")
+    }
+
+    let mut markdown = String::new();
+    markdown.push_str("## Questions\n\n");
+
+    for (index, question) in questions.iter().enumerate() {
+        markdown.push_str(&format!(
+            "{}. {}\n",
+            index + 1,
+            escape_markdown_fence(&question.question)
+        ));
+        if !question.options.is_empty() {
+            for option in &question.options {
+                markdown.push_str(&format!("   - {}\n", escape_markdown_fence(option)));
+            }
+        }
+        markdown.push('\n');
+    }
+
+    markdown
 }

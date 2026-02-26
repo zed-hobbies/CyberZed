@@ -1,10 +1,10 @@
 use crate::{
-    AgentGitWorktreeInfo, ContextServerRegistry, CopyPathTool, CreateDirectoryTool,
-    DbLanguageModel, DbThread, DeletePathTool, DiagnosticsTool, EditFileTool, FetchTool,
-    FindPathTool, GrepTool, ListDirectoryTool, MovePathTool, NowTool, OpenTool, ProjectSnapshot,
-    ReadFileTool, RestoreFileFromDiskTool, SaveFileTool, SpawnAgentTool, StreamingEditFileTool,
-    SystemPromptTemplate, Template, Templates, TerminalTool, ToolPermissionDecision, WebSearchTool,
-    decide_permission_from_settings,
+    AgentGitWorktreeInfo, AskClarificationTool, ContextServerRegistry, CopyPathTool,
+    CreateDirectoryTool, DbLanguageModel, DbThread, DeletePathTool, DiagnosticsTool, EditFileTool,
+    FetchTool, FindPathTool, GrepTool, ListDirectoryTool, MovePathTool, NowTool, OpenTool,
+    ProjectSnapshot, ProposePlanTool, ReadFileTool, RestoreFileFromDiskTool, SaveFileTool,
+    SpawnAgentTool, StreamingEditFileTool, SystemPromptTemplate, Template, Templates, TerminalTool,
+    ToolPermissionDecision, WebSearchTool, decide_permission_from_settings,
 };
 use acp_thread::{MentionUri, UserMessageId};
 use action_log::ActionLog;
@@ -15,7 +15,7 @@ use feature_flags::{
 use agent_client_protocol as acp;
 use agent_settings::{
     AgentProfileId, AgentProfileSettings, AgentSettings, SUMMARIZE_THREAD_DETAILED_PROMPT,
-    SUMMARIZE_THREAD_PROMPT,
+    SUMMARIZE_THREAD_PROMPT, CLUSTER_MODE_SYSTEM_PROMPT,
 };
 use anyhow::{Context as _, Result, anyhow};
 use chrono::{DateTime, Utc};
@@ -1395,6 +1395,8 @@ impl Thread {
             self.project.clone(),
             self.action_log.clone(),
         ));
+        self.add_tool(AskClarificationTool);
+        self.add_tool(ProposePlanTool);
         self.add_tool(SaveFileTool::new(self.project.clone()));
         self.add_tool(RestoreFileFromDiskTool::new(self.project.clone()));
         self.add_tool(TerminalTool::new(self.project.clone(), environment.clone()));
@@ -2624,10 +2626,14 @@ impl Thread {
             self.messages.len()
         );
 
+        let profile_system_prompt =
+            (self.profile_id.as_str() == agent_settings::builtin_profiles::CLUSTER_MODE)
+                .then_some(CLUSTER_MODE_SYSTEM_PROMPT);
         let system_prompt = SystemPromptTemplate {
             project: self.project_context.read(cx),
             available_tools,
             model_name: self.model.as_ref().map(|m| m.name().0.to_string()),
+            profile_system_prompt,
         }
         .render(&self.templates)
         .context("failed to build system prompt")
@@ -3326,6 +3332,41 @@ impl ToolCallEventStream {
 
             Err(anyhow!("Permission to run tool denied by user"))
         })
+    }
+
+    /// Request an explicit user choice for this tool call (non-permission UI).
+    ///
+    /// This reuses the tool-call authorization UI to present custom buttons, but does not
+    /// persist any "always allow/deny" settings.
+    pub fn request_user_choice(
+        &self,
+        title: impl Into<String>,
+        options: acp_thread::PermissionOptions,
+        cx: &mut App,
+    ) -> Task<Result<acp::PermissionOptionId>> {
+        let (response_tx, response_rx) = oneshot::channel();
+        if let Err(error) = self
+            .stream
+            .0
+            .unbounded_send(Ok(ThreadEvent::ToolCallAuthorization(
+                ToolCallAuthorization {
+                    tool_call: acp::ToolCallUpdate::new(
+                        self.tool_use_id.to_string(),
+                        acp::ToolCallUpdateFields::new().title(title.into()),
+                    ),
+                    options,
+                    response: response_tx,
+                    context: None,
+                },
+            )))
+        {
+            log::error!("Failed to send tool call choice request: {error}");
+            return Task::ready(Err(anyhow!(
+                "Failed to send tool call choice request: {error}"
+            )));
+        }
+
+        cx.spawn(async move |_cx| Ok(response_rx.await?))
     }
 
     pub fn authorize(

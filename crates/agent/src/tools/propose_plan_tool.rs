@@ -1,11 +1,11 @@
-use crate::{AgentTool, ToolCallEventStream};
-use anyhow::Result;
+use acp_thread::PermissionOptions;
+use agent_client_protocol as acp;
 use gpui::{App, SharedString, Task};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-pub const PROPOSE_PLAN_TOOL_NAME: &str = "propose_plan";
+use crate::{AgentTool, ToolCallEventStream};
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct PlanModule {
@@ -33,14 +33,10 @@ impl AgentTool for ProposePlanTool {
     type Input = ProposePlanInput;
     type Output = String;
 
-    fn name() -> &'static str {
-        PROPOSE_PLAN_TOOL_NAME
-    }
+    const NAME: &'static str = "propose_plan";
 
-    fn kind() -> agent_client_protocol::ToolKind {
-        // We use 'Other' as this is a custom interaction tool, not a direct file/terminal edit.
-        // It requires user interaction (clicking Build), similar to confirmation.
-        agent_client_protocol::ToolKind::Other
+    fn kind() -> acp::ToolKind {
+        acp::ToolKind::Other
     }
 
     fn initial_title(
@@ -48,64 +44,133 @@ impl AgentTool for ProposePlanTool {
         _input: Result<Self::Input, serde_json::Value>,
         _cx: &mut App,
     ) -> SharedString {
-        "Proposing Plan".into()
+        "Plan".into()
     }
 
     fn run(
         self: Arc<Self>,
-        _input: Self::Input,
-        _event_stream: ToolCallEventStream,
-        _cx: &mut App,
-    ) -> Task<Result<String>> {
-        // This tool doesn't "run" in the traditional sense immediately.
-        // It presents a UI to the user. The "Build" button in the UI will
-        // trigger the completion of this tool call.
-        //
-        // However, the current AgentTool trait expects `run` to return a Task that resolves
-        // when the tool is done.
-        //
-        // For `ProposePlan`, we want to suspend execution until the user interacts.
-        // This is similar to `WaitingForConfirmation` status in `AcpThread`.
-        //
-        // Strategy:
-        // 1. The tool is called by the Agent.
-        // 2. We return a Task that waits for a signal from the UI.
-        // 3. The UI renders the Plan Card based on the `ProposePlanInput`.
-        // 4. When user clicks "Build", we resolve the Task with "Plan Approved".
-        //
-        // BUT: The current `AgentTool::run` signature returns `Task<Result<String>>`.
-        // If we want to wait for user input, we might need a channel or similar mechanism
-        // passed via `ToolCallEventStream` or handled via `status`.
-        //
-        // Actually, `ToolCallEventStream` has `cancelled_by_user`. We might need something like
-        // `approved_by_user` or just use the `ToolCallAuthorization` flow but customized.
-        //
-        // Let's look at how `ToolCallAuthorization` works. It suspends the tool *before* `run` is called
-        // if permission is needed. Here we want the tool to *run* (show UI) and then wait.
-        //
-        // Simpler approach for V1:
-        // The `run` method just returns a placeholder string immediately, BUT we update the
-        // `ToolCall` status to a custom state or use the `WaitingForConfirmation` mechanism manually?
-        //
-        // No, `WaitingForConfirmation` prevents `run` from being called.
-        //
-        // Let's make `run` wait indefinitely until the UI sends a signal.
-        // We can use `ToolCallEventStream` to listen for a custom event if we extend it,
-        // or we can use a global registry of pending plans.
-        //
-        // Better yet: The `ProposePlan` tool effectively *is* the UI interaction.
-        // The `run` method can just return "Plan presented to user. Waiting for approval..."
-        // and we handle the "Build" click by sending a *new* user message "Build it!"
-        // which prompts the Agent to proceed.
-        //
-        // This fits the "Chat" model better:
-        // Agent: "Here is the plan [ProposePlanTool]" (Tool Output: "Plan displayed")
-        // User: [Clicks Build] -> Sends "Plan Approved. Proceed."
-        // Agent: "Okay, starting..."
-        //
-        // So `run` can just return a success message immediately, and the UI
-        // renders the *Input* of the tool call as the interactive card.
+        input: Self::Input,
+        event_stream: ToolCallEventStream,
+        cx: &mut App,
+    ) -> Task<Result<Self::Output, Self::Output>> {
+        if input.proposed_modules.is_empty() {
+            return Task::ready(Err(
+                "No plan modules were provided. Please propose at least one module.".to_string(),
+            ));
+        }
 
-        Task::ready(Ok("Plan proposed. Waiting for user approval.".to_string()))
+        let markdown = render_plan_markdown(&input);
+        event_stream.update_fields(
+            acp::ToolCallUpdateFields::new()
+                .title("Plan (awaiting approval)")
+                .content(vec![acp::ToolCallContent::Content(acp::Content::new(markdown))]),
+        );
+
+        let options = PermissionOptions::Flat(vec![
+            acp::PermissionOption::new(
+                acp::PermissionOptionId::new("build_plan"),
+                "Build Plan",
+                acp::PermissionOptionKind::AllowOnce,
+            ),
+            acp::PermissionOption::new(
+                acp::PermissionOptionId::new("revise_plan"),
+                "Revise Plan",
+                acp::PermissionOptionKind::AllowOnce,
+            ),
+        ]);
+
+        let choice_task = event_stream.request_user_choice("Approve this plan?", options, cx);
+        let event_stream = event_stream.clone();
+
+        cx.spawn(async move |_cx| {
+            let choice = choice_task
+                .await
+                .map_err(|e| format!("Failed to receive plan approval: {e}"))?;
+
+            match choice.0.as_ref() {
+                "build_plan" => {
+                    event_stream.update_fields(
+                        acp::ToolCallUpdateFields::new().title("Plan approved"),
+                    );
+                    Ok("Plan approved. Proceed with execution.".to_string())
+                }
+                "revise_plan" => {
+                    event_stream.update_fields(
+                        acp::ToolCallUpdateFields::new().title("Plan revision requested"),
+                    );
+                    Ok("Plan revision requested by the user. Return to consultation; do NOT execute."
+                        .to_string())
+                }
+                other => Ok(format!(
+                    "User selected `{other}`. Return to consultation; do NOT execute until approved."
+                )),
+            }
+        })
     }
+}
+
+fn render_plan_markdown(input: &ProposePlanInput) -> String {
+    fn escape_markdown_fence(text: &str) -> String {
+        text.replace("```", "`\u{200B}``")
+    }
+
+    fn as_blockquote(text: &str) -> String {
+        let mut out = String::new();
+        for line in text.lines() {
+            out.push_str("> ");
+            out.push_str(line);
+            out.push('\n');
+        }
+        out
+    }
+
+    let mut markdown = String::new();
+    markdown.push_str("## Proposed Modules\n\n");
+
+    for module in &input.proposed_modules {
+        let tier = module
+            .execution_tier
+            .as_deref()
+            .filter(|tier| !tier.trim().is_empty())
+            .unwrap_or("main");
+
+        markdown.push_str(&format!(
+            "- **{}** (`{}`)\n",
+            escape_markdown_fence(&module.name),
+            escape_markdown_fence(tier)
+        ));
+
+        if !module.description.trim().is_empty() {
+            markdown.push_str(&format!(
+                "  - {}\n",
+                escape_markdown_fence(module.description.trim())
+            ));
+        }
+
+        if !module.dependencies.is_empty() {
+            let deps = module
+                .dependencies
+                .iter()
+                .map(|d| format!("`{}`", escape_markdown_fence(d)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            markdown.push_str(&format!("  - deps: {deps}\n"));
+        }
+    }
+
+    if !input.thinking.trim().is_empty() {
+        markdown.push_str("\n## Rationale\n\n");
+        markdown.push_str(&as_blockquote(&escape_markdown_fence(input.thinking.trim())));
+    }
+
+    if !input.risk_assessment.trim().is_empty() {
+        markdown.push_str("\n## Risks\n\n");
+        markdown.push_str(&as_blockquote(&escape_markdown_fence(
+            input.risk_assessment.trim(),
+        )));
+    }
+
+    markdown.push_str("\n---\n\nSelect **Build Plan** to approve and start execution.");
+
+    markdown
 }

@@ -1,6 +1,8 @@
 [build]
 # v0 mangling scheme provides more detailed backtraces around closures
 rustflags = ["-C", "symbol-mangling-version=v0", "--cfg", "tokio_unstable"]
+# Override `D:\ghost1.0\.cargo\config.toml` so Zed doesn't build into the Cunning3D target dir.
+target-dir = "F:/cargo-target2/Zed"
 
 [alias]
 xtask = "run --package xtask --"

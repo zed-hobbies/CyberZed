@@ -1,4 +1,5 @@
 mod context_server_registry;
+mod ask_clarification_tool;
 mod copy_path_tool;
 mod create_directory_tool;
 mod delete_path_tool;
@@ -11,6 +12,7 @@ mod list_directory_tool;
 mod move_path_tool;
 mod now_tool;
 mod open_tool;
+mod propose_plan_tool;
 mod read_file_tool;
 mod restore_file_from_disk_tool;
 mod save_file_tool;
@@ -24,6 +26,7 @@ use crate::AgentTool;
 use language_model::{LanguageModelRequestTool, LanguageModelToolSchemaFormat};
 
 pub use context_server_registry::*;
+pub use ask_clarification_tool::*;
 pub use copy_path_tool::*;
 pub use create_directory_tool::*;
 pub use delete_path_tool::*;
@@ -36,6 +39,7 @@ pub use list_directory_tool::*;
 pub use move_path_tool::*;
 pub use now_tool::*;
 pub use open_tool::*;
+pub use propose_plan_tool::*;
 pub use read_file_tool::*;
 pub use restore_file_from_disk_tool::*;
 pub use save_file_tool::*;
@@ -113,6 +117,7 @@ macro_rules! tools {
 }
 
 tools! {
+    AskClarificationTool,
     CopyPathTool,
     CreateDirectoryTool,
     DeletePathTool,
@@ -125,6 +130,7 @@ tools! {
     MovePathTool,
     NowTool,
     OpenTool,
+    ProposePlanTool,
     ReadFileTool,
     RestoreFileFromDiskTool,
     SaveFileTool,
