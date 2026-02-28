@@ -405,7 +405,12 @@ impl ConnectionView {
             .unwrap_or_else(|| paths::home_dir().as_path().into())
     }
 
-    pub fn open_session(&mut self, resume_thread: AgentSessionInfo, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_session(
+        &mut self,
+        resume_thread: AgentSessionInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let session_id = resume_thread.session_id.clone();
 
         if let Some(connected) = self.as_connected_mut() {
@@ -457,12 +462,7 @@ impl ConnectionView {
                     Ok(err) => {
                         cx.update(|window, cx| {
                             Self::handle_auth_required(
-                                this,
-                                err,
-                                agent_name,
-                                connection,
-                                window,
-                                cx,
+                                this, err, agent_name, connection, window, cx,
                             )
                         })?;
                         return Ok::<(), anyhow::Error>(());
@@ -507,7 +507,7 @@ impl ConnectionView {
                 }
                 Err(err) => server_view.update_in(cx, |this, window, cx| {
                     if let Some(active) = this.active_thread() {
-                        active.update(cx, |active, cx| active.handle_any_thread_error(err, cx));
+                        active.update(cx, |active, cx| active.handle_thread_error(err, cx));
                     } else {
                         this.handle_load_error(err, window, cx);
                     }
@@ -536,7 +536,9 @@ impl ConnectionView {
         let this = cx.entity().downgrade();
 
         let session_cwd = Self::session_cwd_for(&project, None, cx);
-        let task = connection.clone().new_session(project.clone(), session_cwd.as_ref(), cx);
+        let task = connection
+            .clone()
+            .new_session(project.clone(), session_cwd.as_ref(), cx);
 
         cx.spawn_in(window, async move |server_view, cx| {
             let result = match task.await {
@@ -544,7 +546,9 @@ impl ConnectionView {
                 Err(e) => match e.downcast::<acp_thread::AuthRequired>() {
                     Ok(err) => {
                         cx.update(|window, cx| {
-                            Self::handle_auth_required(this, err, agent_name, connection, window, cx)
+                            Self::handle_auth_required(
+                                this, err, agent_name, connection, window, cx,
+                            )
                         })?;
                         return Ok::<(), anyhow::Error>(());
                     }
@@ -589,7 +593,7 @@ impl ConnectionView {
                 }
                 Err(err) => server_view.update_in(cx, |this, window, cx| {
                     if let Some(active) = this.active_thread() {
-                        active.update(cx, |active, cx| active.handle_any_thread_error(err, cx));
+                        active.update(cx, |active, cx| active.handle_thread_error(err, cx));
                     } else {
                         this.handle_load_error(err, window, cx);
                     }

@@ -214,6 +214,7 @@ pub trait AgentSessionConfigOptions {
 pub struct AgentSessionListRequest {
     pub cwd: Option<PathBuf>,
     pub cursor: Option<String>,
+    pub limit: Option<usize>,
     pub meta: Option<acp::Meta>,
 }
 

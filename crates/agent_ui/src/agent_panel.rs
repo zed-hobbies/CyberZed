@@ -58,8 +58,8 @@ use fs::Fs;
 use gpui::{
     Action, Animation, AnimationExt, AnyElement, App, AsyncWindowContext, ClipboardItem, Corner,
     DismissEvent, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, KeyContext,
-    MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Subscription, Task, UpdateGlobal, WeakEntity,
-    prelude::*, pulsating_between,
+    MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Subscription, Task, UpdateGlobal,
+    WeakEntity, prelude::*, pulsating_between,
 };
 use language::LanguageRegistry;
 use language_model::{ConfigurationError, LanguageModelRegistry};
@@ -70,8 +70,9 @@ use search::{BufferSearchBar, buffer_search};
 use settings::{Settings, update_settings_file};
 use theme::ThemeSettings;
 use ui::{
-    Callout, ContextMenu, ContextMenuEntry, KeyBinding, PopoverMenu, PopoverMenuHandle, Tab,
-    Tooltip, prelude::*, right_click_menu, utils::WithRemSize, SpinnerLabel,
+    Callout, ContextMenu, ContextMenuEntry, DropdownMenu, KeyBinding, PopoverMenu,
+    PopoverMenuHandle, SpinnerLabel, Tab, Tooltip, prelude::*, right_click_menu,
+    utils::WithRemSize,
 };
 use util::ResultExt as _;
 use workspace::{
@@ -92,6 +93,7 @@ const SESSIONS_RESIZE_HANDLE_SIZE: Pixels = px(6.);
 const SESSIONS_DEFAULT_WIDTH: Pixels = px(260.);
 const SESSIONS_MIN_WIDTH: Pixels = px(180.);
 const SESSIONS_MAX_WIDTH: Pixels = px(560.);
+const SESSIONS_SIDEBAR_INITIAL_LIMIT: usize = 7;
 
 #[derive(Clone)]
 struct DraggedSessionsSidebar;
@@ -556,6 +558,7 @@ pub struct AgentPanel {
     previous_sessions_drag_x: Option<Pixels>,
     sessions_query_editor: Entity<Editor>,
     sessions_query: SharedString,
+    sessions_sidebar_show_all: bool,
     pinned_sessions: Vec<acp::SessionId>,
     completed_sessions: Vec<acp::SessionId>,
     last_seen_sessions: Vec<(acp::SessionId, i64)>,
@@ -697,7 +700,9 @@ impl AgentPanel {
                         panel.session_title_overrides = serialized_panel
                             .session_title_overrides
                             .iter()
-                            .map(|(id, title)| (acp::SessionId::new(id.clone()), title.clone().into()))
+                            .map(|(id, title)| {
+                                (acp::SessionId::new(id.clone()), title.clone().into())
+                            })
                             .collect();
                         if let Some(selected_agent) = serialized_panel.selected_agent.clone() {
                             panel.selected_agent = selected_agent;
@@ -940,6 +945,7 @@ impl AgentPanel {
             previous_sessions_drag_x: None,
             sessions_query_editor,
             sessions_query: SharedString::default(),
+            sessions_sidebar_show_all: false,
             pinned_sessions: Vec::new(),
             completed_sessions: Vec::new(),
             last_seen_sessions: Vec::new(),
@@ -1724,12 +1730,6 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let was_in_agent_history = matches!(
-            self.active_view,
-            ActiveView::History {
-                kind: HistoryKind::AgentThreads
-            }
-        );
         let current_is_uninitialized = matches!(self.active_view, ActiveView::Uninitialized);
         let current_is_history = matches!(self.active_view, ActiveView::History { .. });
         let new_is_history = matches!(new_view, ActiveView::History { .. });
@@ -1761,18 +1761,6 @@ impl AgentPanel {
             }
             _ => None,
         };
-
-        let is_in_agent_history = matches!(
-            self.active_view,
-            ActiveView::History {
-                kind: HistoryKind::AgentThreads
-            }
-        );
-
-        if !was_in_agent_history && is_in_agent_history {
-            self.acp_history
-                .update(cx, |history, cx| history.refresh_full_history(cx));
-        }
 
         if focus {
             self.focus_handle(cx).focus(window, cx);
@@ -1901,7 +1889,11 @@ impl AgentPanel {
     }
 
     fn preferred_project_cwd(&self, cx: &App) -> PathBuf {
-        let mut worktrees = self.project.read(cx).visible_worktrees(cx).collect::<Vec<_>>();
+        let mut worktrees = self
+            .project
+            .read(cx)
+            .visible_worktrees(cx)
+            .collect::<Vec<_>>();
         worktrees.sort_by(|left, right| {
             left.read(cx)
                 .is_single_file()
@@ -2067,7 +2059,7 @@ impl AgentPanel {
                 db_thread.title = new_title.clone();
                 let save_task = cx.update(|_window, cx| {
                     thread_store.update(cx, |store, cx| {
-                        store.save_thread(session_id, db_thread, cx)
+                        store.save_thread(session_id, db_thread, Default::default(), cx)
                     })
                 })?;
                 save_task.await.log_err();
@@ -2139,10 +2131,10 @@ impl AgentPanel {
             let store = project.read(cx).agent_server_store().clone();
             let server = ext_agent.server(self.fs.clone(), self.thread_store.clone());
             let delegate = AgentServerDelegate::new(store, project.clone(), None, None);
-            let connect_task = server.connect(Some(fallback_cwd.as_path()), delegate, cx);
+            let connect_task = server.connect(delegate, cx);
 
             cx.spawn_in(window, async move |this, cx| {
-                let (connection, _) = connect_task.await?;
+                let connection = connect_task.await?;
                 if !connection.supports_load_session() {
                     anyhow::bail!("This external agent does not support loading session history");
                 }
@@ -2189,7 +2181,7 @@ impl AgentPanel {
             let title = db_thread.title.clone();
             let save_task = cx.update(|_window, cx| {
                 thread_store.update(cx, |store, cx| {
-                    store.save_thread(new_session_id.clone(), db_thread, cx)
+                    store.save_thread(new_session_id.clone(), db_thread, Default::default(), cx)
                 })
             })?;
             save_task.await?;
@@ -2376,11 +2368,15 @@ impl AgentPanel {
 
         if self.selected_agent != selected_agent {
             self.selected_agent = selected_agent;
+            self.sessions_sidebar_show_all = false;
             self.serialize(cx);
         }
 
         if can_reuse_server_view {
-            if matches!(self.active_view, ActiveView::History { .. } | ActiveView::Configuration) {
+            if matches!(
+                self.active_view,
+                ActiveView::History { .. } | ActiveView::Configuration
+            ) {
                 if let Some(previous_view) = self.previous_view.take() {
                     self.set_active_view(previous_view, true, window, cx);
                 }
@@ -3706,7 +3702,7 @@ impl AgentPanel {
 }
 
 impl AgentPanel {
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         use acp_thread::ThreadStatus;
 
         let workspace = self.workspace.clone();
@@ -3719,7 +3715,10 @@ impl AgentPanel {
         let now = chrono::Utc::now();
         let cutoff = now - chrono::TimeDelta::days(3);
 
-        let history = self.acp_history.read(cx).sessions().to_vec();
+        let (history, history_has_more_pages) = {
+            let history = self.acp_history.read(cx);
+            (history.sessions().to_vec(), history.has_more_pages())
+        };
         let mut active_history = Vec::new();
         let mut completed_history = Vec::new();
         for entry in history {
@@ -3759,6 +3758,24 @@ impl AgentPanel {
             active_history.retain(matches);
             completed_history.retain(matches);
         }
+
+        let should_cap_sidebar_sessions = query.is_empty() && !self.sessions_sidebar_show_all;
+        let mut has_hidden_sessions = false;
+        if should_cap_sidebar_sessions {
+            let mut remaining = SESSIONS_SIDEBAR_INITIAL_LIMIT;
+            let active_limit = active_history.len().min(remaining);
+            remaining = remaining.saturating_sub(active_limit);
+            let completed_limit = completed_history.len().min(remaining);
+
+            has_hidden_sessions =
+                active_history.len() > active_limit || completed_history.len() > completed_limit;
+            active_history.truncate(active_limit);
+            completed_history.truncate(completed_limit);
+        }
+
+        let show_load_more_dropdown = query.is_empty()
+            && !self.sessions_sidebar_show_all
+            && (history_has_more_pages || has_hidden_sessions);
 
         let create_resize_handle = || {
             div()
@@ -3844,7 +3861,40 @@ impl AgentPanel {
                                 let agent = this.selected_agent.clone();
                                 this.new_agent_thread(agent, window, cx);
                             })),
-                    ),
+                    )
+                    .when(show_load_more_dropdown, |this| {
+                        let panel = cx.entity().downgrade();
+                        let should_refresh = history_has_more_pages;
+                        let load_more_menu =
+                            ContextMenu::build(window, cx, move |menu, _window, _cx| {
+                                let panel = panel.clone();
+                                menu.entry("Load all sessions", None, move |_window, cx| {
+                                    if let Some(panel) = panel.upgrade() {
+                                        panel.update(cx, |panel, cx| {
+                                            panel.sessions_sidebar_show_all = true;
+                                            if should_refresh {
+                                                panel.acp_history.update(cx, |history, cx| {
+                                                    history.refresh_full_history(cx);
+                                                });
+                                            }
+                                            cx.notify();
+                                        });
+                                    }
+                                })
+                            });
+
+                        this.child(
+                            DropdownMenu::new(
+                                "agent-sessions-load-more",
+                                "More Sessions",
+                                load_more_menu,
+                            )
+                            .style(ui::DropdownStyle::Outlined)
+                            .trigger_size(ButtonSize::Compact)
+                            .full_width(true)
+                            .handle(self.agent_sessions_menu_handle.clone()),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -4619,7 +4669,7 @@ impl Render for AgentPanel {
                                                 .child(server_view.clone())
                                                 .child(self.render_drag_target(cx)),
                                         )
-                                        .child(self.render_sidebar(cx)),
+                                        .child(self.render_sidebar(window, cx)),
                                 ),
                         )
                     }

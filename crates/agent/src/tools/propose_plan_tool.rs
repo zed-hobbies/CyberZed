@@ -5,7 +5,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-use crate::{AgentTool, ToolCallEventStream};
+use crate::{AgentTool, ToolCallEventStream, ToolInput};
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct PlanModule {
@@ -49,40 +49,48 @@ impl AgentTool for ProposePlanTool {
 
     fn run(
         self: Arc<Self>,
-        input: Self::Input,
+        input: ToolInput<Self::Input>,
         event_stream: ToolCallEventStream,
         cx: &mut App,
     ) -> Task<Result<Self::Output, Self::Output>> {
-        if input.proposed_modules.is_empty() {
-            return Task::ready(Err(
-                "No plan modules were provided. Please propose at least one module.".to_string(),
-            ));
-        }
+        cx.spawn(async move |cx| {
+            let input = input
+                .recv()
+                .await
+                .map_err(|e| format!("Failed to receive tool input: {e}"))?;
+            if input.proposed_modules.is_empty() {
+                return Err(
+                    "No plan modules were provided. Please propose at least one module."
+                        .to_string(),
+                );
+            }
 
-        let markdown = render_plan_markdown(&input);
-        event_stream.update_fields(
-            acp::ToolCallUpdateFields::new()
-                .title("Plan (awaiting approval)")
-                .content(vec![acp::ToolCallContent::Content(acp::Content::new(markdown))]),
-        );
+            let markdown = render_plan_markdown(&input);
+            event_stream.update_fields(
+                acp::ToolCallUpdateFields::new()
+                    .title("Plan (awaiting approval)")
+                    .content(vec![acp::ToolCallContent::Content(acp::Content::new(
+                        markdown,
+                    ))]),
+            );
 
-        let options = PermissionOptions::Flat(vec![
-            acp::PermissionOption::new(
-                acp::PermissionOptionId::new("build_plan"),
-                "Build Plan",
-                acp::PermissionOptionKind::AllowOnce,
-            ),
-            acp::PermissionOption::new(
-                acp::PermissionOptionId::new("revise_plan"),
-                "Revise Plan",
-                acp::PermissionOptionKind::AllowOnce,
-            ),
-        ]);
+            let options = PermissionOptions::Flat(vec![
+                acp::PermissionOption::new(
+                    acp::PermissionOptionId::new("build_plan"),
+                    "Build Plan",
+                    acp::PermissionOptionKind::AllowOnce,
+                ),
+                acp::PermissionOption::new(
+                    acp::PermissionOptionId::new("revise_plan"),
+                    "Revise Plan",
+                    acp::PermissionOptionKind::AllowOnce,
+                ),
+            ]);
 
-        let choice_task = event_stream.request_user_choice("Approve this plan?", options, cx);
-        let event_stream = event_stream.clone();
+            let choice_task =
+                cx.update(|cx| event_stream.request_user_choice("Approve this plan?", options, cx));
+            let event_stream = event_stream.clone();
 
-        cx.spawn(async move |_cx| {
             let choice = choice_task
                 .await
                 .map_err(|e| format!("Failed to receive plan approval: {e}"))?;
@@ -160,7 +168,9 @@ fn render_plan_markdown(input: &ProposePlanInput) -> String {
 
     if !input.thinking.trim().is_empty() {
         markdown.push_str("\n## Rationale\n\n");
-        markdown.push_str(&as_blockquote(&escape_markdown_fence(input.thinking.trim())));
+        markdown.push_str(&as_blockquote(&escape_markdown_fence(
+            input.thinking.trim(),
+        )));
     }
 
     if !input.risk_assessment.trim().is_empty() {

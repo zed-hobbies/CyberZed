@@ -408,6 +408,21 @@ impl ThreadsDatabase {
             s().ok();
         }
 
+        connection.exec(indoc! {"
+            CREATE INDEX IF NOT EXISTS threads_updated_at_idx ON threads(updated_at DESC)
+        "})?()
+        .map_err(|e| anyhow!("Failed to create threads_updated_at_idx: {}", e))?;
+
+        connection.exec(indoc! {"
+            CREATE INDEX IF NOT EXISTS threads_parent_updated_at_idx ON threads(parent_id, updated_at DESC)
+        "})?()
+        .map_err(|e| anyhow!("Failed to create threads_parent_updated_at_idx: {}", e))?;
+
+        connection.exec(indoc! {"
+            CREATE INDEX IF NOT EXISTS threads_cwd_parent_updated_at_idx ON threads(cwd, parent_id, updated_at DESC)
+        "})?()
+        .map_err(|e| anyhow!("Failed to create threads_cwd_parent_updated_at_idx: {}", e))?;
+
         let db = Self {
             executor,
             connection: Arc::new(Mutex::new(connection)),
@@ -499,18 +514,15 @@ impl ThreadsDatabase {
         self.executor.spawn(async move {
             let connection = connection.lock();
 
-            let mut select = connection.select_bound::<
-                (),
-                (
-                    Arc<str>,
-                    Option<Arc<str>>,
-                    Option<String>,
-                    Option<String>,
-                    Option<String>,
-                    String,
-                    String,
-                ),
-            >(indoc! {"
+            let mut select = connection.select_bound::<(), (
+                Arc<str>,
+                Option<Arc<str>>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                String,
+                String,
+            )>(indoc! {"
                 SELECT id, parent_id, cwd, folder_paths, folder_paths_order, summary, updated_at
                 FROM threads
                 ORDER BY updated_at DESC
@@ -519,7 +531,8 @@ impl ThreadsDatabase {
             let rows = select(())?;
             let mut threads = Vec::new();
 
-            for (id, parent_id, cwd, folder_paths, folder_paths_order, summary, updated_at) in rows {
+            for (id, parent_id, cwd, folder_paths, folder_paths_order, summary, updated_at) in rows
+            {
                 let folder_paths = folder_paths
                     .map(|paths| {
                         PathList::deserialize(&util::path_list::SerializedPathList {
@@ -539,6 +552,80 @@ impl ThreadsDatabase {
             }
 
             Ok(threads)
+        })
+    }
+
+    pub fn list_threads_page(
+        &self,
+        cwd_filter: Option<PathBuf>,
+        offset: usize,
+        limit: usize,
+    ) -> Task<Result<(Vec<DbThreadMetadata>, bool)>> {
+        let connection = self.connection.clone();
+
+        self.executor.spawn(async move {
+            if limit == 0 {
+                return Ok((Vec::new(), false));
+            }
+
+            let connection = connection.lock();
+            let query_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+            let query_offset = i64::try_from(offset).unwrap_or(i64::MAX);
+
+            let rows = if let Some(cwd_filter) = cwd_filter {
+                let mut select = connection.select_bound::<(String, i64, i64), (
+                    Arc<str>,
+                    Option<Arc<str>>,
+                    Option<String>,
+                    String,
+                    String,
+                )>(indoc! {"
+                        SELECT id, parent_id, cwd, summary, updated_at
+                        FROM threads
+                        WHERE parent_id IS NULL AND cwd = ?
+                        ORDER BY updated_at DESC
+                        LIMIT ? OFFSET ?
+                    "})?;
+                select((
+                    cwd_filter.to_string_lossy().into_owned(),
+                    query_limit,
+                    query_offset,
+                ))?
+            } else {
+                let mut select = connection.select_bound::<(i64, i64), (
+                    Arc<str>,
+                    Option<Arc<str>>,
+                    Option<String>,
+                    String,
+                    String,
+                )>(indoc! {"
+                        SELECT id, parent_id, cwd, summary, updated_at
+                        FROM threads
+                        WHERE parent_id IS NULL
+                        ORDER BY updated_at DESC
+                        LIMIT ? OFFSET ?
+                    "})?;
+                select((query_limit, query_offset))?
+            };
+
+            let mut threads = Vec::new();
+            for (id, parent_id, cwd, summary, updated_at) in rows {
+                threads.push(DbThreadMetadata {
+                    id: acp::SessionId::new(id),
+                    parent_session_id: parent_id.map(acp::SessionId::new),
+                    cwd: cwd.map(PathBuf::from),
+                    title: summary.into(),
+                    updated_at: DateTime::parse_from_rfc3339(&updated_at)?.with_timezone(&Utc),
+                    folder_paths: PathList::default(),
+                });
+            }
+
+            let has_more = threads.len() > limit;
+            if has_more {
+                threads.truncate(limit);
+            }
+
+            Ok((threads, has_more))
         })
     }
 
@@ -619,7 +706,7 @@ mod tests {
     use chrono::{DateTime, TimeZone, Utc};
     use collections::HashMap;
     use gpui::TestAppContext;
-    use std::sync::Arc;
+    use std::{path::PathBuf, sync::Arc};
 
     #[test]
     fn test_shared_thread_roundtrip() {
@@ -864,5 +951,108 @@ mod tests {
         let threads = database.list_threads().await.unwrap();
         assert_eq!(threads.len(), 1);
         assert!(threads[0].folder_paths.is_empty());
+    }
+
+    #[gpui::test]
+    async fn test_list_threads_page_paginates_and_excludes_subagent_threads(
+        cx: &mut TestAppContext,
+    ) {
+        let database = ThreadsDatabase::new(cx.executor()).unwrap();
+
+        let first_id = session_id("thread-a");
+        let second_id = session_id("thread-b");
+        let third_id = session_id("thread-c");
+        let subagent_id = session_id("thread-subagent");
+
+        let first = make_thread(
+            "Thread A",
+            Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap(),
+        );
+        let second = make_thread(
+            "Thread B",
+            Utc.with_ymd_and_hms(2024, 1, 2, 0, 0, 0).unwrap(),
+        );
+        let third = make_thread(
+            "Thread C",
+            Utc.with_ymd_and_hms(2024, 1, 3, 0, 0, 0).unwrap(),
+        );
+        let mut subagent = make_thread(
+            "Subagent Thread",
+            Utc.with_ymd_and_hms(2024, 1, 4, 0, 0, 0).unwrap(),
+        );
+        subagent.subagent_context = Some(crate::SubagentContext {
+            parent_thread_id: third_id.clone(),
+            depth: 1,
+        });
+
+        database
+            .save_thread(first_id.clone(), first, PathList::default())
+            .await
+            .unwrap();
+        database
+            .save_thread(second_id.clone(), second, PathList::default())
+            .await
+            .unwrap();
+        database
+            .save_thread(third_id.clone(), third, PathList::default())
+            .await
+            .unwrap();
+        database
+            .save_thread(subagent_id.clone(), subagent, PathList::default())
+            .await
+            .unwrap();
+
+        let (page_1, has_more_1) = database.list_threads_page(None, 0, 2).await.unwrap();
+        assert!(has_more_1);
+        assert_eq!(page_1.len(), 2);
+        assert_eq!(page_1[0].id, third_id);
+        assert_eq!(page_1[1].id, second_id);
+        assert!(page_1.iter().all(|entry| entry.id != subagent_id));
+
+        let (page_2, has_more_2) = database.list_threads_page(None, 2, 2).await.unwrap();
+        assert!(!has_more_2);
+        assert_eq!(page_2.len(), 1);
+        assert_eq!(page_2[0].id, first_id);
+    }
+
+    #[gpui::test]
+    async fn test_list_threads_page_respects_cwd_filter(cx: &mut TestAppContext) {
+        let database = ThreadsDatabase::new(cx.executor()).unwrap();
+
+        let cwd_a = PathBuf::from("/repo/a");
+        let cwd_b = PathBuf::from("/repo/b");
+
+        let id_a = session_id("thread-a");
+        let id_b = session_id("thread-b");
+
+        let mut thread_a = make_thread(
+            "Thread A",
+            Utc.with_ymd_and_hms(2024, 2, 1, 0, 0, 0).unwrap(),
+        );
+        thread_a.cwd = Some(cwd_a.clone());
+
+        let mut thread_b = make_thread(
+            "Thread B",
+            Utc.with_ymd_and_hms(2024, 2, 2, 0, 0, 0).unwrap(),
+        );
+        thread_b.cwd = Some(cwd_b);
+
+        database
+            .save_thread(id_a.clone(), thread_a, PathList::default())
+            .await
+            .unwrap();
+        database
+            .save_thread(id_b, thread_b, PathList::default())
+            .await
+            .unwrap();
+
+        let (threads, has_more) = database
+            .list_threads_page(Some(cwd_a.clone()), 0, 10)
+            .await
+            .unwrap();
+        assert!(!has_more);
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].id, id_a);
+        assert_eq!(threads[0].cwd, Some(cwd_a));
     }
 }

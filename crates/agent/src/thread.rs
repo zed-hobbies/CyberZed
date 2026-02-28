@@ -1,9 +1,9 @@
 use crate::{
-    AgentGitWorktreeInfo, AskClarificationTool, ContextServerRegistry, CopyPathTool,
-    CreateDirectoryTool, DbLanguageModel, DbThread, DeletePathTool, DiagnosticsTool, EditFileTool,
-    FetchTool, FindPathTool, GrepTool, ListDirectoryTool, MovePathTool, NowTool, OpenTool,
-    ProjectSnapshot, ProposePlanTool, ReadFileTool, RestoreFileFromDiskTool, SaveFileTool,
-    SpawnAgentTool, StreamingEditFileTool, SystemPromptTemplate, Template, Templates, TerminalTool,
+    AskClarificationTool, ContextServerRegistry, CopyPathTool, CreateDirectoryTool,
+    DbLanguageModel, DbThread, DeletePathTool, DiagnosticsTool, EditFileTool, FetchTool,
+    FindPathTool, GrepTool, ListDirectoryTool, MovePathTool, NowTool, OpenTool, ProjectSnapshot,
+    ProposePlanTool, ReadFileTool, RestoreFileFromDiskTool, SaveFileTool, SpawnAgentTool,
+    StreamingEditFileTool, SystemPromptTemplate, Template, Templates, TerminalTool,
     ToolPermissionDecision, WebSearchTool, decide_permission_from_settings,
 };
 use acp_thread::{MentionUri, UserMessageId};
@@ -14,8 +14,8 @@ use feature_flags::{
 
 use agent_client_protocol as acp;
 use agent_settings::{
-    AgentProfileId, AgentProfileSettings, AgentSettings, SUMMARIZE_THREAD_DETAILED_PROMPT,
-    SUMMARIZE_THREAD_PROMPT, CLUSTER_MODE_SYSTEM_PROMPT,
+    AgentProfileId, AgentProfileSettings, AgentSettings, CLUSTER_MODE_SYSTEM_PROMPT,
+    SUMMARIZE_THREAD_DETAILED_PROMPT, SUMMARIZE_THREAD_PROMPT,
 };
 use anyhow::{Context as _, Result, anyhow};
 use chrono::{DateTime, Utc};
@@ -1222,16 +1222,11 @@ impl Thread {
         let mut thread = DbThread {
             title: self.title(),
             cwd: self
-                .git_worktree_info
-                .as_ref()
-                .map(|info| info.worktree_path.clone())
-                .or_else(|| {
-                    self.project
-                        .read(cx)
-                        .visible_worktrees(cx)
-                        .next()
-                        .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
-                }),
+                .project
+                .read(cx)
+                .visible_worktrees(cx)
+                .next()
+                .map(|worktree| worktree.read(cx).abs_path().to_path_buf()),
             messages: self.messages.clone(),
             updated_at: self.updated_at,
             detailed_summary: self.summary.clone(),
@@ -2681,9 +2676,9 @@ impl Thread {
             self.messages.len()
         );
 
-        let profile_system_prompt =
-            (self.profile_id.as_str() == agent_settings::builtin_profiles::CLUSTER_MODE)
-                .then_some(CLUSTER_MODE_SYSTEM_PROMPT);
+        let profile_system_prompt = (self.profile_id.as_str()
+            == agent_settings::builtin_profiles::CLUSTER_MODE)
+            .then_some(CLUSTER_MODE_SYSTEM_PROMPT);
         let system_prompt = SystemPromptTemplate {
             project: self.project_context.read(cx),
             available_tools,

@@ -13,11 +13,13 @@ use std::{fmt::Display, ops::Range, rc::Rc};
 use text::Bias;
 use time::{OffsetDateTime, UtcOffset};
 use ui::{
-    ElementId, HighlightedLabel, IconButtonShape, ListItem, ListItemSpacing, Tab, Tooltip,
-    WithScrollbar, prelude::*,
+    ContextMenu, DropdownMenu, ElementId, HighlightedLabel, IconButtonShape, ListItem,
+    ListItemSpacing, Tab, Tooltip, WithScrollbar, prelude::*,
 };
 
 const DEFAULT_TITLE: &SharedString = &SharedString::new_static("New Thread");
+const INITIAL_SESSION_PAGE_SIZE: usize = 7;
+const FULL_HISTORY_PAGE_SIZE: usize = 100;
 
 fn thread_title(entry: &AgentSessionInfo) -> &SharedString {
     entry
@@ -30,6 +32,7 @@ fn thread_title(entry: &AgentSessionInfo) -> &SharedString {
 pub struct ThreadHistory {
     session_list: Option<Rc<dyn AgentSessionList>>,
     sessions: Vec<AgentSessionInfo>,
+    has_more_pages: bool,
     cwd_filter: Option<std::path::PathBuf>,
     scroll_handle: UniformListScrollHandle,
     selected_index: usize,
@@ -101,6 +104,7 @@ impl ThreadHistory {
         let mut this = Self {
             session_list: None,
             sessions: Vec::new(),
+            has_more_pages: false,
             cwd_filter: None,
             scroll_handle,
             selected_index: 0,
@@ -179,6 +183,7 @@ impl ThreadHistory {
 
         self.session_list = session_list;
         self.sessions.clear();
+        self.has_more_pages = false;
         self.visible_items.clear();
         self.selected_index = 0;
         self._visible_items_task = Task::ready(());
@@ -277,6 +282,7 @@ impl ThreadHistory {
         cx: &mut Context<Self>,
     ) {
         let Some(session_list) = self.session_list.clone() else {
+            self.has_more_pages = false;
             self.update_visible_items(preserve_selected_item, cx);
             return;
         };
@@ -287,11 +293,17 @@ impl ThreadHistory {
         // but means sessions may be in a partial state until the new refresh completes.
         self._refresh_task = cx.spawn(async move |this, cx| {
             let mut cursor: Option<String> = None;
-            let mut is_first_page = true;
+            let mut all_sessions = Vec::new();
+            let page_size = if load_all_pages {
+                FULL_HISTORY_PAGE_SIZE
+            } else {
+                INITIAL_SESSION_PAGE_SIZE
+            };
 
             loop {
                 let request = AgentSessionListRequest {
                     cursor: cursor.clone(),
+                    limit: Some(page_size),
                     cwd: cwd_filter.clone(),
                     ..Default::default()
                 };
@@ -309,19 +321,17 @@ impl ThreadHistory {
                     next_cursor,
                     ..
                 } = response;
+                all_sessions.extend(page_sessions);
 
-                this.update(cx, |this, cx| {
-                    if is_first_page {
-                        this.sessions = page_sessions;
-                    } else {
-                        this.sessions.extend(page_sessions);
-                    }
-                    this.update_visible_items(preserve_selected_item, cx);
-                })
-                .ok();
-
-                is_first_page = false;
+                let has_more_pages = next_cursor.is_some();
                 if !load_all_pages {
+                    let visible_sessions = all_sessions;
+                    this.update(cx, |this, cx| {
+                        this.sessions = visible_sessions;
+                        this.has_more_pages = has_more_pages;
+                        this.update_visible_items(preserve_selected_item, cx);
+                    })
+                    .ok();
                     break;
                 }
 
@@ -331,11 +341,27 @@ impl ThreadHistory {
                             log::warn!(
                                 "Session list pagination returned the same cursor; stopping to avoid a loop."
                             );
+                            let visible_sessions = all_sessions;
+                            this.update(cx, |this, cx| {
+                                this.sessions = visible_sessions;
+                                this.has_more_pages = false;
+                                this.update_visible_items(preserve_selected_item, cx);
+                            })
+                            .ok();
                             break;
                         }
                         cursor = Some(next_cursor);
                     }
-                    None => break,
+                    None => {
+                        let visible_sessions = all_sessions;
+                        this.update(cx, |this, cx| {
+                            this.sessions = visible_sessions;
+                            this.has_more_pages = false;
+                            this.update_visible_items(preserve_selected_item, cx);
+                        })
+                        .ok();
+                        break;
+                    }
                 }
             }
         });
@@ -347,6 +373,10 @@ impl ThreadHistory {
 
     pub fn has_session_list(&self) -> bool {
         self.session_list.is_some()
+    }
+
+    pub fn has_more_pages(&self) -> bool {
+        self.has_more_pages
     }
 
     pub fn refresh(&mut self, _cx: &mut Context<Self>) {
@@ -769,7 +799,30 @@ impl Render for ThreadHistory {
                             .color(Color::Muted)
                             .size(IconSize::Small),
                     )
-                    .child(self.search_editor.clone()),
+                    .child(self.search_editor.clone())
+                    .when(
+                        self.has_more_pages && self.search_query.is_empty(),
+                        |this| {
+                            let history = cx.entity().downgrade();
+                            let load_menu =
+                                ContextMenu::build(window, cx, move |menu, _window, _cx| {
+                                    let history = history.clone();
+                                    menu.entry("Load all sessions", None, move |_window, cx| {
+                                        if let Some(history) = history.upgrade() {
+                                            history.update(cx, |history, cx| {
+                                                history.refresh_full_history(cx)
+                                            });
+                                        }
+                                    })
+                                });
+
+                            this.child(
+                                DropdownMenu::new("thread-history-load-more", "More", load_menu)
+                                    .style(ui::DropdownStyle::Outlined)
+                                    .trigger_size(ButtonSize::Compact),
+                            )
+                        },
+                    ),
             )
             .child({
                 let view = v_flex()
@@ -1142,6 +1195,7 @@ mod tests {
         first_page_sessions: Vec<AgentSessionInfo>,
         second_page_sessions: Vec<AgentSessionInfo>,
         requested_cursors: Arc<Mutex<Vec<Option<String>>>>,
+        requested_limits: Arc<Mutex<Vec<Option<usize>>>>,
         async_responses: bool,
         updates_tx: smol::channel::Sender<SessionListUpdate>,
         updates_rx: smol::channel::Receiver<SessionListUpdate>,
@@ -1157,6 +1211,7 @@ mod tests {
                 first_page_sessions,
                 second_page_sessions,
                 requested_cursors: Arc::new(Mutex::new(Vec::new())),
+                requested_limits: Arc::new(Mutex::new(Vec::new())),
                 async_responses: false,
                 updates_tx: tx,
                 updates_rx: rx,
@@ -1172,8 +1227,16 @@ mod tests {
             self.requested_cursors.lock().unwrap().clone()
         }
 
+        fn requested_limits(&self) -> Vec<Option<usize>> {
+            self.requested_limits.lock().unwrap().clone()
+        }
+
         fn clear_requested_cursors(&self) {
             self.requested_cursors.lock().unwrap().clear()
+        }
+
+        fn clear_requested_limits(&self) {
+            self.requested_limits.lock().unwrap().clear()
         }
 
         fn send_update(&self, update: SessionListUpdate) {
@@ -1188,6 +1251,7 @@ mod tests {
             cx: &mut App,
         ) -> Task<anyhow::Result<AgentSessionListResponse>> {
             let requested_cursors = self.requested_cursors.clone();
+            let requested_limits = self.requested_limits.clone();
             let first_page_sessions = self.first_page_sessions.clone();
             let second_page_sessions = self.second_page_sessions.clone();
 
@@ -1196,6 +1260,7 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push(request.cursor.clone());
+                requested_limits.lock().unwrap().push(request.limit);
 
                 match request.cursor.as_deref() {
                     None => AgentSessionListResponse {
@@ -1263,6 +1328,10 @@ mod tests {
             );
         });
         assert_eq!(session_list.requested_cursors(), vec![None]);
+        assert_eq!(
+            session_list.requested_limits(),
+            vec![Some(INITIAL_SESSION_PAGE_SIZE)]
+        );
     }
 
     #[gpui::test]
@@ -1279,6 +1348,7 @@ mod tests {
         });
         cx.run_until_parked();
         session_list.clear_requested_cursors();
+        session_list.clear_requested_limits();
 
         history.update(cx, |history, cx| history.refresh_full_history(cx));
         cx.run_until_parked();
@@ -1297,6 +1367,10 @@ mod tests {
         assert_eq!(
             session_list.requested_cursors(),
             vec![None, Some("page-2".to_string())]
+        );
+        assert_eq!(
+            session_list.requested_limits(),
+            vec![Some(FULL_HISTORY_PAGE_SIZE), Some(FULL_HISTORY_PAGE_SIZE)]
         );
     }
 

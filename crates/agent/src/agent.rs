@@ -865,11 +865,21 @@ impl NativeAgent {
                 return;
             };
             let db_thread = db_thread.await;
-            database
+            let metadata = ThreadStore::thread_metadata_from_db_thread(
+                id.clone(),
+                &db_thread,
+                folder_paths.clone(),
+            );
+            if database
                 .save_thread(id, db_thread, folder_paths)
                 .await
-                .log_err();
-            thread_store.update(cx, |store, cx| store.reload(cx));
+                .log_err()
+                .is_some()
+            {
+                thread_store.update(cx, |store, cx| {
+                    store.update_saved_thread_metadata(metadata, cx);
+                });
+            }
         });
     }
 
@@ -1462,6 +1472,8 @@ pub struct NativeAgentSessionList {
 }
 
 impl NativeAgentSessionList {
+    const DEFAULT_PAGE_SIZE: usize = 50;
+
     fn new(thread_store: Entity<ThreadStore>, cx: &mut App) -> Self {
         let (tx, rx) = smol::channel::unbounded();
         let this_tx = tx.clone();
@@ -1500,22 +1512,41 @@ impl AgentSessionList for NativeAgentSessionList {
         cx: &mut App,
     ) -> Task<Result<AgentSessionListResponse>> {
         let requested_cwd = request.cwd.clone();
-        let sessions = self
-            .thread_store
-            .read(cx)
-            .entries()
-            .filter(|entry| {
-                let Some(requested_cwd) = requested_cwd.as_ref() else {
-                    return true;
-                };
-                let Some(entry_cwd) = entry.cwd.as_ref() else {
-                    return false;
-                };
-                entry_cwd == requested_cwd
+        let page_size = request
+            .limit
+            .filter(|limit| *limit > 0)
+            .unwrap_or(Self::DEFAULT_PAGE_SIZE);
+        let parsed_cursor = request
+            .cursor
+            .as_deref()
+            .map(|cursor| cursor.parse::<usize>());
+        let cursor_offset = parsed_cursor
+            .as_ref()
+            .and_then(|result| result.as_ref().ok().copied())
+            .unwrap_or(0);
+        if parsed_cursor.is_some_and(|result| result.is_err()) {
+            log::warn!(
+                "Invalid session-list cursor {:?}; falling back to 0",
+                request.cursor
+            );
+        }
+
+        let database_future = ThreadsDatabase::connect(cx);
+        cx.background_spawn(async move {
+            let database = database_future.await.map_err(|err| anyhow!(err))?;
+            let (entries, has_more) = database
+                .list_threads_page(requested_cwd, cursor_offset, page_size)
+                .await?;
+            let next_cursor =
+                has_more.then(|| cursor_offset.saturating_add(entries.len()).to_string());
+            let sessions = entries.into_iter().map(Self::to_session_info).collect();
+
+            Ok(AgentSessionListResponse {
+                sessions,
+                next_cursor,
+                meta: None,
             })
-            .map(Self::to_session_info)
-            .collect();
-        Task::ready(Ok(AgentSessionListResponse::new(sessions)))
+        })
     }
 
     fn supports_delete(&self) -> bool {

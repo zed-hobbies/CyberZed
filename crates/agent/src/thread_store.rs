@@ -23,11 +23,10 @@ impl ThreadStore {
     }
 
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let this = Self {
+        let _ = cx;
+        Self {
             threads: Vec::new(),
-        };
-        this.reload(cx);
-        this
+        }
     }
 
     pub fn thread_from_session_id(&self, session_id: &acp::SessionId) -> Option<&DbThreadMetadata> {
@@ -54,10 +53,15 @@ impl ThreadStore {
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
         let database_future = ThreadsDatabase::connect(cx);
+        let metadata =
+            Self::thread_metadata_from_db_thread(id.clone(), &thread, folder_paths.clone());
         cx.spawn(async move |this, cx| {
             let database = database_future.await.map_err(|err| anyhow!(err))?;
             database.save_thread(id, thread, folder_paths).await?;
-            this.update(cx, |this, cx| this.reload(cx))
+            this.update(cx, |this, cx| {
+                this.update_saved_thread_metadata(metadata, cx);
+                Ok(())
+            })?
         })
     }
 
@@ -70,7 +74,10 @@ impl ThreadStore {
         cx.spawn(async move |this, cx| {
             let database = database_future.await.map_err(|err| anyhow!(err))?;
             database.delete_thread(id.clone()).await?;
-            this.update(cx, |this, cx| this.reload(cx))
+            this.update(cx, |this, cx| {
+                this.remove_thread_metadata(&id, cx);
+                Ok(())
+            })?
         })
     }
 
@@ -79,8 +86,64 @@ impl ThreadStore {
         cx.spawn(async move |this, cx| {
             let database = database_future.await.map_err(|err| anyhow!(err))?;
             database.delete_threads().await?;
-            this.update(cx, |this, cx| this.reload(cx))
+            this.update(cx, |this, cx| {
+                this.threads.clear();
+                cx.notify();
+                Ok(())
+            })?
         })
+    }
+
+    pub fn update_saved_thread_metadata(
+        &mut self,
+        metadata: DbThreadMetadata,
+        cx: &mut Context<Self>,
+    ) {
+        if metadata.parent_session_id.is_some() {
+            self.remove_thread_metadata(&metadata.id, cx);
+            return;
+        }
+
+        self.upsert_thread_metadata(metadata);
+        cx.notify();
+    }
+
+    fn upsert_thread_metadata(&mut self, metadata: DbThreadMetadata) {
+        if let Some(ix) = self
+            .threads
+            .iter()
+            .position(|entry| entry.id == metadata.id)
+        {
+            self.threads.remove(ix);
+        }
+        self.threads.push(metadata);
+        self.threads.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    }
+
+    fn remove_thread_metadata(&mut self, id: &acp::SessionId, cx: &mut Context<Self>) {
+        let before = self.threads.len();
+        self.threads.retain(|entry| &entry.id != id);
+        if self.threads.len() != before {
+            cx.notify();
+        }
+    }
+
+    pub fn thread_metadata_from_db_thread(
+        id: acp::SessionId,
+        thread: &DbThread,
+        folder_paths: PathList,
+    ) -> DbThreadMetadata {
+        DbThreadMetadata {
+            id,
+            parent_session_id: thread
+                .subagent_context
+                .as_ref()
+                .map(|context| context.parent_thread_id.clone()),
+            cwd: thread.cwd.clone(),
+            title: thread.title.clone(),
+            updated_at: thread.updated_at,
+            folder_paths,
+        }
     }
 
     pub fn reload(&self, cx: &mut Context<Self>) {

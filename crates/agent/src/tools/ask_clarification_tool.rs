@@ -4,7 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-use crate::{AgentTool, ToolCallEventStream};
+use crate::{AgentTool, ToolCallEventStream, ToolInput};
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct Question {
@@ -42,24 +42,26 @@ impl AgentTool for AskClarificationTool {
 
     fn run(
         self: Arc<Self>,
-        input: Self::Input,
+        input: ToolInput<Self::Input>,
         event_stream: ToolCallEventStream,
-        _cx: &mut App,
+        cx: &mut App,
     ) -> Task<Result<Self::Output, Self::Output>> {
-        if input.questions.is_empty() {
-            return Task::ready(Err("No clarification questions were provided.".to_string()));
-        }
+        cx.spawn(async move |_cx| {
+            let input = input
+                .recv()
+                .await
+                .map_err(|e| format!("Failed to receive tool input: {e}"))?;
+            if input.questions.is_empty() {
+                return Err("No clarification questions were provided.".to_string());
+            }
 
-        let markdown = render_questions_markdown(&input.questions);
-        event_stream.update_fields(
-            acp::ToolCallUpdateFields::new().content(vec![acp::ToolCallContent::Content(
-                acp::Content::new(markdown),
-            )]),
-        );
+            let markdown = render_questions_markdown(&input.questions);
+            event_stream.update_fields(acp::ToolCallUpdateFields::new().content(vec![
+                acp::ToolCallContent::Content(acp::Content::new(markdown)),
+            ]));
 
-        Task::ready(Ok(
-            "Clarification requested. Waiting for the user to respond.".to_string(),
-        ))
+            Ok("Clarification requested. Waiting for the user to respond.".to_string())
+        })
     }
 }
 

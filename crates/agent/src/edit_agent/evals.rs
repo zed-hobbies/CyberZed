@@ -1533,6 +1533,7 @@ impl EditAgentTest {
                 project: &project_context,
                 available_tools: tool_names,
                 model_name: None,
+                profile_system_prompt: None,
             };
             let templates = Templates::new();
             template.render(&templates).unwrap()
