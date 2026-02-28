@@ -1471,6 +1471,12 @@ pub struct NativeAgentSessionList {
     _subscription: Subscription,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SessionListCursor {
+    updated_at: DateTime<Utc>,
+    session_id: acp::SessionId,
+}
+
 impl NativeAgentSessionList {
     const DEFAULT_PAGE_SIZE: usize = 50;
 
@@ -1503,6 +1509,42 @@ impl NativeAgentSessionList {
     pub fn thread_store(&self) -> &Entity<ThreadStore> {
         &self.thread_store
     }
+
+    fn parse_cursor(raw: Option<&str>) -> Option<SessionListCursor> {
+        let Some(raw) = raw else {
+            return None;
+        };
+
+        match serde_json::from_str::<SessionListCursor>(raw) {
+            Ok(cursor) => Some(cursor),
+            Err(error) => {
+                if raw.parse::<usize>().is_ok() {
+                    // Legacy offset cursor support. Caller falls back to offset pagination.
+                    return None;
+                }
+                log::warn!(
+                    "Invalid session-list keyset cursor {:?}; starting from first page: {error}",
+                    raw
+                );
+                None
+            }
+        }
+    }
+
+    fn encode_cursor(entry: &DbThreadMetadata) -> Option<String> {
+        serde_json::to_string(&SessionListCursor {
+            updated_at: entry.updated_at,
+            session_id: entry.id.clone(),
+        })
+        .map(Some)
+        .unwrap_or_else(|error| {
+            log::warn!(
+                "Failed to serialize session-list cursor for session {}: {error}",
+                entry.id
+            );
+            None
+        })
+    }
 }
 
 impl AgentSessionList for NativeAgentSessionList {
@@ -1516,29 +1558,34 @@ impl AgentSessionList for NativeAgentSessionList {
             .limit
             .filter(|limit| *limit > 0)
             .unwrap_or(Self::DEFAULT_PAGE_SIZE);
-        let parsed_cursor = request
-            .cursor
-            .as_deref()
-            .map(|cursor| cursor.parse::<usize>());
-        let cursor_offset = parsed_cursor
-            .as_ref()
-            .and_then(|result| result.as_ref().ok().copied())
-            .unwrap_or(0);
-        if parsed_cursor.is_some_and(|result| result.is_err()) {
-            log::warn!(
-                "Invalid session-list cursor {:?}; falling back to 0",
-                request.cursor
-            );
-        }
+        let cursor = Self::parse_cursor(request.cursor.as_deref()).map(|cursor| DbThreadListCursor {
+            updated_at: cursor.updated_at,
+            session_id: cursor.session_id,
+        });
+        let offset_cursor = if cursor.is_none() {
+            request
+                .cursor
+                .as_deref()
+                .and_then(|raw| raw.parse::<usize>().ok())
+        } else {
+            None
+        };
 
         let database_future = ThreadsDatabase::connect(cx);
         cx.background_spawn(async move {
             let database = database_future.await.map_err(|err| anyhow!(err))?;
-            let (entries, has_more) = database
-                .list_threads_page(requested_cwd, cursor_offset, page_size)
-                .await?;
-            let next_cursor =
-                has_more.then(|| cursor_offset.saturating_add(entries.len()).to_string());
+            let (entries, has_more) = if let Some(offset_cursor) = offset_cursor {
+                database
+                    .list_threads_page(requested_cwd, offset_cursor, page_size)
+                    .await?
+            } else {
+                database
+                    .list_threads_page_after(requested_cwd, cursor, page_size)
+                    .await?
+            };
+            let next_cursor = has_more
+                .then(|| entries.last().and_then(Self::encode_cursor))
+                .flatten();
             let sessions = entries.into_iter().map(Self::to_session_info).collect();
 
             Ok(AgentSessionListResponse {

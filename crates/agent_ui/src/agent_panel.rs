@@ -1,4 +1,5 @@
 use std::{
+    collections::{HashMap as StdHashMap, HashSet as StdHashSet},
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
@@ -70,7 +71,7 @@ use search::{BufferSearchBar, buffer_search};
 use settings::{Settings, update_settings_file};
 use theme::ThemeSettings;
 use ui::{
-    Callout, ContextMenu, ContextMenuEntry, DropdownMenu, KeyBinding, PopoverMenu,
+    Callout, ContextMenu, ContextMenuEntry, KeyBinding, PopoverMenu,
     PopoverMenuHandle, SpinnerLabel, Tab, Tooltip, prelude::*, right_click_menu,
     utils::WithRemSize,
 };
@@ -94,6 +95,26 @@ const SESSIONS_DEFAULT_WIDTH: Pixels = px(260.);
 const SESSIONS_MIN_WIDTH: Pixels = px(180.);
 const SESSIONS_MAX_WIDTH: Pixels = px(560.);
 const SESSIONS_SIDEBAR_INITIAL_LIMIT: usize = 7;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionsSidebarCacheKey {
+    history_revision: u64,
+    completed_epoch: u64,
+    cutoff_day_bucket: i64,
+}
+
+#[derive(Debug, Clone)]
+struct CachedSidebarSession {
+    info: AgentSessionInfo,
+    normalized_title: String,
+}
+
+#[derive(Debug, Default)]
+struct SessionsSidebarCache {
+    key: Option<SessionsSidebarCacheKey>,
+    active_history: Vec<CachedSidebarSession>,
+    completed_history: Vec<CachedSidebarSession>,
+}
 
 #[derive(Clone)]
 struct DraggedSessionsSidebar;
@@ -544,7 +565,6 @@ pub struct AgentPanel {
     new_thread_menu_handle: PopoverMenuHandle<ContextMenu>,
     agent_panel_menu_handle: PopoverMenuHandle<ContextMenu>,
     agent_navigation_menu_handle: PopoverMenuHandle<ContextMenu>,
-    agent_sessions_menu_handle: PopoverMenuHandle<ContextMenu>,
     agent_navigation_menu: Option<Entity<ContextMenu>>,
     _extension_subscription: Option<Subscription>,
     width: Option<Pixels>,
@@ -559,8 +579,10 @@ pub struct AgentPanel {
     sessions_query_editor: Entity<Editor>,
     sessions_query: SharedString,
     sessions_sidebar_show_all: bool,
+    sessions_sidebar_cache: SessionsSidebarCache,
     pinned_sessions: Vec<acp::SessionId>,
     completed_sessions: Vec<acp::SessionId>,
+    completed_sessions_epoch: u64,
     last_seen_sessions: Vec<(acp::SessionId, i64)>,
     renaming_session: Option<acp::SessionId>,
     rename_editor: Entity<Editor>,
@@ -922,7 +944,6 @@ impl AgentPanel {
             new_thread_menu_handle: PopoverMenuHandle::default(),
             agent_panel_menu_handle: PopoverMenuHandle::default(),
             agent_navigation_menu_handle: PopoverMenuHandle::default(),
-            agent_sessions_menu_handle: PopoverMenuHandle::default(),
             agent_navigation_menu: None,
             _extension_subscription: extension_subscription,
             width: None,
@@ -946,8 +967,10 @@ impl AgentPanel {
             sessions_query_editor,
             sessions_query: SharedString::default(),
             sessions_sidebar_show_all: false,
+            sessions_sidebar_cache: SessionsSidebarCache::default(),
             pinned_sessions: Vec::new(),
             completed_sessions: Vec::new(),
+            completed_sessions_epoch: 0,
             last_seen_sessions: Vec::new(),
             renaming_session: None,
             rename_editor,
@@ -1933,13 +1956,6 @@ impl AgentPanel {
         format!("{}d", delta.num_days())
     }
 
-    fn last_seen_ts(&self, session_id: &acp::SessionId) -> Option<i64> {
-        self.last_seen_sessions
-            .iter()
-            .find(|(id, _)| id == session_id)
-            .map(|(_, ts)| *ts)
-    }
-
     fn mark_seen(&mut self, session_id: acp::SessionId, cx: &mut Context<Self>) {
         let ts = chrono::Utc::now().timestamp();
         if let Some(ix) = self
@@ -1952,14 +1968,6 @@ impl AgentPanel {
             self.last_seen_sessions.push((session_id, ts));
         }
         self.serialize(cx);
-    }
-
-    fn is_pinned_session(&self, session_id: &acp::SessionId) -> bool {
-        self.pinned_sessions.iter().any(|id| id == session_id)
-    }
-
-    fn is_completed_session(&self, session_id: &acp::SessionId) -> bool {
-        self.completed_sessions.iter().any(|id| id == session_id)
     }
 
     fn toggle_pinned_session(&mut self, session_id: acp::SessionId, cx: &mut Context<Self>) {
@@ -1982,6 +1990,8 @@ impl AgentPanel {
         } else {
             self.completed_sessions.push(session_id);
         }
+        self.completed_sessions_epoch = self.completed_sessions_epoch.saturating_add(1);
+        self.sessions_sidebar_cache.key = None;
         cx.notify();
         self.serialize(cx);
     }
@@ -2212,12 +2222,14 @@ impl AgentPanel {
         if let Some(ix) = self.pinned_sessions.iter().position(|id| id == &session_id) {
             self.pinned_sessions.remove(ix);
         }
+        let mut completed_changed = false;
         if let Some(ix) = self
             .completed_sessions
             .iter()
             .position(|id| id == &session_id)
         {
             self.completed_sessions.remove(ix);
+            completed_changed = true;
         }
         if let Some(ix) = self
             .session_title_overrides
@@ -2225,6 +2237,10 @@ impl AgentPanel {
             .position(|(id, _)| id == &session_id)
         {
             self.session_title_overrides.remove(ix);
+        }
+        if completed_changed {
+            self.completed_sessions_epoch = self.completed_sessions_epoch.saturating_add(1);
+            self.sessions_sidebar_cache.key = None;
         }
         let delete_task = self
             .acp_history
@@ -3702,7 +3718,7 @@ impl AgentPanel {
 }
 
 impl AgentPanel {
-    fn render_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         use acp_thread::ThreadStatus;
 
         let workspace = self.workspace.clone();
@@ -3714,50 +3730,87 @@ impl AgentPanel {
 
         let now = chrono::Utc::now();
         let cutoff = now - chrono::TimeDelta::days(3);
-
-        let (history, history_has_more_pages) = {
-            let history = self.acp_history.read(cx);
-            (history.sessions().to_vec(), history.has_more_pages())
-        };
-        let mut active_history = Vec::new();
-        let mut completed_history = Vec::new();
-        for entry in history {
-            if self.is_completed_session(&entry.session_id) {
-                completed_history.push(entry);
-                continue;
-            }
-
-            let is_active = entry
-                .updated_at
-                .as_ref()
-                .is_some_and(|updated| *updated >= cutoff)
-                || entry.updated_at.is_none();
-            if is_active {
-                active_history.push(entry);
-            } else {
-                completed_history.push(entry);
-            }
-        }
-
-        // Sort newest first (missing timestamps treated as newest).
-        let sort_key = |e: &AgentSessionInfo| e.updated_at.unwrap_or(now);
-        active_history.sort_by(|a, b| sort_key(b).cmp(&sort_key(a)));
-        completed_history.sort_by(|a, b| sort_key(b).cmp(&sort_key(a)));
-
         let query = self.sessions_query.as_ref().trim().to_lowercase();
-        if !query.is_empty() {
-            let matches = |entry: &AgentSessionInfo| {
-                entry
+
+        let (history_revision, history_has_more_pages) = {
+            let history = self.acp_history.read(cx);
+            (history.revision(), history.has_more_pages())
+        };
+        let cache_key = SessionsSidebarCacheKey {
+            history_revision,
+            completed_epoch: self.completed_sessions_epoch,
+            cutoff_day_bucket: cutoff.timestamp().div_euclid(86_400),
+        };
+        if self.sessions_sidebar_cache.key.as_ref() != Some(&cache_key) {
+            let sessions = {
+                let history = self.acp_history.read(cx);
+                history.sessions().to_vec()
+            };
+            let completed_sessions: StdHashSet<&acp::SessionId> =
+                self.completed_sessions.iter().collect();
+
+            let mut active_history = Vec::new();
+            let mut completed_history = Vec::new();
+            for entry in sessions {
+                let normalized_title = entry
                     .title
                     .as_ref()
                     .map(|t| t.as_ref())
                     .unwrap_or(DEFAULT_THREAD_TITLE)
-                    .to_lowercase()
-                    .contains(&query)
+                    .to_lowercase();
+                let cached_entry = CachedSidebarSession {
+                    info: entry,
+                    normalized_title,
+                };
+
+                if completed_sessions.contains(&cached_entry.info.session_id) {
+                    completed_history.push(cached_entry);
+                    continue;
+                }
+
+                let is_active = cached_entry
+                    .info
+                    .updated_at
+                    .as_ref()
+                    .is_some_and(|updated| *updated >= cutoff)
+                    || cached_entry.info.updated_at.is_none();
+                if is_active {
+                    active_history.push(cached_entry);
+                } else {
+                    completed_history.push(cached_entry);
+                }
+            }
+
+            // Sort newest first (missing timestamps treated as newest).
+            let sort_key = |e: &CachedSidebarSession| e.info.updated_at.unwrap_or(now);
+            active_history.sort_by(|a, b| sort_key(b).cmp(&sort_key(a)));
+            completed_history.sort_by(|a, b| sort_key(b).cmp(&sort_key(a)));
+
+            self.sessions_sidebar_cache = SessionsSidebarCache {
+                key: Some(cache_key),
+                active_history,
+                completed_history,
             };
-            active_history.retain(matches);
-            completed_history.retain(matches);
         }
+
+        let mut active_history: Vec<&CachedSidebarSession> = if query.is_empty() {
+            self.sessions_sidebar_cache.active_history.iter().collect()
+        } else {
+            self.sessions_sidebar_cache
+                .active_history
+                .iter()
+                .filter(|entry| entry.normalized_title.contains(&query))
+                .collect()
+        };
+        let mut completed_history: Vec<&CachedSidebarSession> = if query.is_empty() {
+            self.sessions_sidebar_cache.completed_history.iter().collect()
+        } else {
+            self.sessions_sidebar_cache
+                .completed_history
+                .iter()
+                .filter(|entry| entry.normalized_title.contains(&query))
+                .collect()
+        };
 
         let should_cap_sidebar_sessions = query.is_empty() && !self.sessions_sidebar_show_all;
         let mut has_hidden_sessions = false;
@@ -3767,12 +3820,18 @@ impl AgentPanel {
             remaining = remaining.saturating_sub(active_limit);
             let completed_limit = completed_history.len().min(remaining);
 
-            has_hidden_sessions =
-                active_history.len() > active_limit || completed_history.len() > completed_limit;
+            has_hidden_sessions = active_history.len() > active_limit
+                || completed_history.len() > completed_limit;
             active_history.truncate(active_limit);
             completed_history.truncate(completed_limit);
         }
 
+        let pinned_sessions: StdHashSet<acp::SessionId> =
+            self.pinned_sessions.iter().cloned().collect();
+        let completed_sessions: StdHashSet<acp::SessionId> =
+            self.completed_sessions.iter().cloned().collect();
+        let last_seen_sessions: StdHashMap<acp::SessionId, i64> =
+            self.last_seen_sessions.iter().cloned().collect();
         let show_load_more_dropdown = query.is_empty()
             && !self.sessions_sidebar_show_all
             && (history_has_more_pages || has_hidden_sessions);
@@ -3861,40 +3920,7 @@ impl AgentPanel {
                                 let agent = this.selected_agent.clone();
                                 this.new_agent_thread(agent, window, cx);
                             })),
-                    )
-                    .when(show_load_more_dropdown, |this| {
-                        let panel = cx.entity().downgrade();
-                        let should_refresh = history_has_more_pages;
-                        let load_more_menu =
-                            ContextMenu::build(window, cx, move |menu, _window, _cx| {
-                                let panel = panel.clone();
-                                menu.entry("Load all sessions", None, move |_window, cx| {
-                                    if let Some(panel) = panel.upgrade() {
-                                        panel.update(cx, |panel, cx| {
-                                            panel.sessions_sidebar_show_all = true;
-                                            if should_refresh {
-                                                panel.acp_history.update(cx, |history, cx| {
-                                                    history.refresh_full_history(cx);
-                                                });
-                                            }
-                                            cx.notify();
-                                        });
-                                    }
-                                })
-                            });
-
-                        this.child(
-                            DropdownMenu::new(
-                                "agent-sessions-load-more",
-                                "More Sessions",
-                                load_more_menu,
-                            )
-                            .style(ui::DropdownStyle::Outlined)
-                            .trigger_size(ButtonSize::Compact)
-                            .full_width(true)
-                            .handle(self.agent_sessions_menu_handle.clone()),
-                        )
-                    }),
+                    ),
             )
             .child(
                 div()
@@ -3905,15 +3931,15 @@ impl AgentPanel {
                     .text_color(cx.theme().colors().text_muted),
             )
             .children(active_history.into_iter().enumerate().map(|(ix, entry)| {
-                let session_id = entry.session_id.clone();
+                let session_id = entry.info.session_id.clone();
                 let title: SharedString = self
                     .override_title(&session_id)
-                    .or_else(|| entry.title.clone())
+                    .or_else(|| entry.info.title.clone())
                     .unwrap_or_else(|| DEFAULT_THREAD_TITLE.into());
 
                 let is_active = active_session_id.as_ref() == Some(&session_id);
-                let is_pinned = self.is_pinned_session(&session_id);
-                let is_completed = self.is_completed_session(&session_id);
+                let is_pinned = pinned_sessions.contains(&session_id);
+                let is_completed = completed_sessions.contains(&session_id);
                 let is_renaming = self.renaming_session.as_ref() == Some(&session_id);
                 let rename_editor = self.rename_editor.clone();
 
@@ -3924,12 +3950,13 @@ impl AgentPanel {
 
                 let is_unread = !is_active
                     && !is_generating
-                    && entry.updated_at.as_ref().is_some_and(|updated| {
-                        self.last_seen_ts(&session_id)
-                            .is_some_and(|ts| updated.timestamp() > ts)
+                    && entry.info.updated_at.as_ref().is_some_and(|updated| {
+                        last_seen_sessions
+                            .get(&session_id)
+                            .is_some_and(|ts| updated.timestamp() > *ts)
                     });
 
-                let time_label = Self::format_relative_time(entry.updated_at, now);
+                let time_label = Self::format_relative_time(entry.info.updated_at, now);
 
                 let bg_color = if is_active {
                     cx.theme().colors().element_selected
@@ -4312,14 +4339,14 @@ impl AgentPanel {
             })
             .when(!completed_history.is_empty(), |this| {
                 this.children(completed_history.into_iter().enumerate().map(|(ix, entry)| {
-                    let session_id = entry.session_id.clone();
+                    let session_id = entry.info.session_id.clone();
                     let title: SharedString = self
                         .override_title(&session_id)
-                        .or_else(|| entry.title.clone())
+                        .or_else(|| entry.info.title.clone())
                         .unwrap_or_else(|| DEFAULT_THREAD_TITLE.into());
 
-                    let is_pinned = self.is_pinned_session(&session_id);
-                    let time_label = Self::format_relative_time(entry.updated_at, now);
+                    let is_pinned = pinned_sessions.contains(&session_id);
+                    let time_label = Self::format_relative_time(entry.info.updated_at, now);
                     let is_active = active_session_id.as_ref() == Some(&session_id);
 
                     let bg_color = if is_active {
@@ -4580,6 +4607,34 @@ impl AgentPanel {
                             }),
                     )
                 }))
+            })
+            .when(show_load_more_dropdown, |this| {
+                let panel = cx.entity().downgrade();
+                let should_refresh = history_has_more_pages;
+                this.child(
+                    div().px_2().py_1().child(
+                        Button::new("agent-sessions-load-more", "Show More")
+                            .style(ButtonStyle::Transparent)
+                            .label_size(LabelSize::Small)
+                            .icon(IconName::ChevronDown)
+                            .icon_position(IconPosition::End)
+                            .icon_color(Color::Muted)
+                            .full_width()
+                            .on_click(move |_event, _window, cx| {
+                                if let Some(panel) = panel.upgrade() {
+                                    panel.update(cx, |panel, cx| {
+                                        panel.sessions_sidebar_show_all = true;
+                                        if should_refresh {
+                                            panel.acp_history.update(cx, |history, cx| {
+                                                history.refresh_full_history(cx);
+                                            });
+                                        }
+                                        cx.notify();
+                                    });
+                                }
+                            }),
+                    ),
+                )
             })
     }
 }

@@ -32,6 +32,7 @@ fn thread_title(entry: &AgentSessionInfo) -> &SharedString {
 pub struct ThreadHistory {
     session_list: Option<Rc<dyn AgentSessionList>>,
     sessions: Vec<AgentSessionInfo>,
+    revision: u64,
     has_more_pages: bool,
     cwd_filter: Option<std::path::PathBuf>,
     scroll_handle: UniformListScrollHandle,
@@ -104,6 +105,7 @@ impl ThreadHistory {
         let mut this = Self {
             session_list: None,
             sessions: Vec::new(),
+            revision: 0,
             has_more_pages: false,
             cwd_filter: None,
             scroll_handle,
@@ -183,6 +185,7 @@ impl ThreadHistory {
 
         self.session_list = session_list;
         self.sessions.clear();
+        self.revision = self.revision.saturating_add(1);
         self.has_more_pages = false;
         self.visible_items.clear();
         self.selected_index = 0;
@@ -272,6 +275,7 @@ impl ThreadHistory {
             session.meta = Some(meta);
         }
 
+        self.revision = self.revision.saturating_add(1);
         self.update_visible_items(true, cx);
     }
 
@@ -328,6 +332,7 @@ impl ThreadHistory {
                     let visible_sessions = all_sessions;
                     this.update(cx, |this, cx| {
                         this.sessions = visible_sessions;
+                        this.revision = this.revision.saturating_add(1);
                         this.has_more_pages = has_more_pages;
                         this.update_visible_items(preserve_selected_item, cx);
                     })
@@ -344,6 +349,7 @@ impl ThreadHistory {
                             let visible_sessions = all_sessions;
                             this.update(cx, |this, cx| {
                                 this.sessions = visible_sessions;
+                                this.revision = this.revision.saturating_add(1);
                                 this.has_more_pages = false;
                                 this.update_visible_items(preserve_selected_item, cx);
                             })
@@ -356,6 +362,7 @@ impl ThreadHistory {
                         let visible_sessions = all_sessions;
                         this.update(cx, |this, cx| {
                             this.sessions = visible_sessions;
+                            this.revision = this.revision.saturating_add(1);
                             this.has_more_pages = false;
                             this.update_visible_items(preserve_selected_item, cx);
                         })
@@ -394,6 +401,10 @@ impl ThreadHistory {
 
     pub(crate) fn sessions(&self) -> &[AgentSessionInfo] {
         &self.sessions
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub(crate) fn get_recent_sessions(&self, limit: usize) -> Vec<AgentSessionInfo> {
